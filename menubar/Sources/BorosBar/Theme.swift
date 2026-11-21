@@ -26,7 +26,7 @@ enum Provider: String {
         case "claude", "claudecode": self = .claude
         case "codex": self = .codex
         case "grok": self = .grok
-        case "terminal", "agy", "antigravity", "code": self = .antigravity
+        case "terminal", "agy", "antigravity", "antigravity-app", "code": self = .antigravity
         case "opencode": self = .opencode
         default: self = .other
         }
@@ -70,6 +70,7 @@ enum Fmt {
 enum AgentNames {
     static let labels: [String: String] = [
         "terminal": "Antigravity CLI", "agy": "Agy CLI", "antigravity": "Antigravity",
+        "antigravity-app": "Antigravity App",
         "code": "Antigravity IDE", "codex": "Codex", "opencode": "OpenCode",
         "claudecode": "Claude Code", "claude": "Claude Code", "grok": "Grok",
     ]

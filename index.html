@@ -504,6 +504,7 @@
                 grok: 'Grok',
                 terminal: 'Antigravity CLI',
                 antigravity: 'Antigravity',
+                'antigravity-app': 'Antigravity App',
                 code: 'Antigravity IDE',
                 sdk: 'Antigravity SDK'
             };
@@ -521,7 +522,7 @@
         };
         const PROVIDER_ALIAS = {
             claude: 'claude', claudecode: 'claude', codex: 'codex', grok: 'grok', opencode: 'opencode',
-            terminal: 'antigravity', agy: 'antigravity', antigravity: 'antigravity', code: 'antigravity', sdk: 'antigravity'
+            terminal: 'antigravity', agy: 'antigravity', antigravity: 'antigravity', 'antigravity-app': 'antigravity', code: 'antigravity', sdk: 'antigravity'
         };
         function providerTone(key) { return PROVIDER_TONES[PROVIDER_ALIAS[(key || '').toLowerCase()] || 'other']; }
         function providerColor(key) { return providerTone(key).inp; }

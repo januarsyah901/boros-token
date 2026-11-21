@@ -182,8 +182,13 @@ class BorosDatabase {
         const params = [];
 
         if (agent && agent !== 'all') {
-            sql += ' AND (agent = ? OR source = ?)';
-            params.push(agent, agent);
+            if (agent === 'antigravity' || agent === 'antigravity-app') {
+                sql += ' AND (agent IN (?, ?) OR source IN (?, ?))';
+                params.push('antigravity', 'antigravity-app', 'antigravity', 'antigravity-app');
+            } else {
+                sql += ' AND (agent = ? OR source = ?)';
+                params.push(agent, agent);
+            }
         }
         if (from) {
             sql += ' AND timestamp >= ?';

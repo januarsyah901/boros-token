@@ -103,6 +103,7 @@ function getDisplaySource(source) {
         grok: 'Grok',
         terminal: 'Antigravity CLI',
         antigravity: 'Antigravity',
+        'antigravity-app': 'Antigravity App',
         code: 'Antigravity IDE',
         sdk: 'Antigravity SDK'
     };
@@ -225,8 +226,11 @@ function addToHistory(state) {
     const event = {
         timestamp,
         cwd: state.cwd || 'Global',
+        agent: state.agent || source,
         source,
         session_id: sessionId,
+        conversation_title: state.conversation_title || state.title || null,
+        title: state.conversation_title || state.title || null,
         total_input: totalInput,
         total_output: totalOutput,
         current_input: currentInput,
@@ -866,19 +870,24 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify(stats));
     }
     else if (req.method === 'GET' && pathname === '/api/history') {
-        const agent = queryParams.get('agent');
-        const from = queryParams.get('from');
-        const to = queryParams.get('to');
-        const limit = parseInt(queryParams.get('limit') || '100', 10);
-        const offset = parseInt(queryParams.get('offset') || '0', 10);
+        try {
+            const agent = queryParams.get('agent');
+            const from = queryParams.get('from');
+            const to = queryParams.get('to');
+            const limit = parseInt(queryParams.get('limit') || '100', 10);
+            const offset = parseInt(queryParams.get('offset') || '0', 10);
 
-        const events = dbInstance.getFilteredEvents({ agent, from, to, limit, offset });
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
-            total: dbInstance.getTotalEventCount(),
-            count: events.length,
-            events
-        }));
+            const events = dbInstance.getFilteredEvents({ agent, from, to, limit, offset });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                total: dbInstance.getTotalEventCount(),
+                count: events.length,
+                events
+            }));
+        } catch (e) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: e.message || 'Database query error' }));
+        }
     }
     else if (req.method === 'POST' && pathname === '/api/metadata') {
         let body = '';

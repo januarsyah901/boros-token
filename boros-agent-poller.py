@@ -13,6 +13,8 @@ CODEX_DB = os.path.expanduser("~/.codex/logs_2.sqlite")
 CODEX_STATE_DB = os.path.expanduser("~/.codex/state_5.sqlite")
 OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 GROK_LOG = os.path.expanduser("~/.grok/logs/unified.jsonl")
+ANTIGRAVITY_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
+ANTIGRAVITY_DB = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
 
 
 def load_state():
@@ -433,14 +435,249 @@ def process_grok_event(parsed, session_tokens, is_initial=False):
     })
 
 
+def get_antigravity_metadata(conv_id):
+    title = None
+    cwd = None
+    if os.path.exists(ANTIGRAVITY_DB):
+        try:
+            conn = sqlite3.connect(f"file:{ANTIGRAVITY_DB}?mode=ro", uri=True, timeout=3.0)
+            try:
+                row = conn.execute(
+                    "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
+                    (conv_id,),
+                ).fetchone()
+                if row:
+                    if row[0] and str(row[0]).strip():
+                        title = str(row[0]).strip()
+                    if row[1]:
+                        try:
+                            uris = json.loads(row[1])
+                            if uris and isinstance(uris, list) and uris[0]:
+                                u = uris[0]
+                                if u.startswith("file://"):
+                                    cwd = urllib.request.url2pathname(u[7:])
+                                else:
+                                    cwd = u
+                        except Exception:
+                            pass
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    return title, cwd
+
+
+def extract_fallback_title(lines):
+    # 1. Look for explicit user input
+    for entry in lines:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("source") == "USER_EXPLICIT" or entry.get("type") == "USER_INPUT":
+            content = entry.get("content")
+            if not isinstance(content, str):
+                continue
+            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+            text = m.group(1) if m else content
+            lines_text = [l.strip() for l in text.split("\n") if l.strip()]
+            if lines_text:
+                first = re.sub(r"^@\[[^\]]+\]\s*", "", lines_text[0])
+                first = re.sub(r"<[^>]+>", "", first).strip()
+                if first:
+                    return first[:100]
+
+    # 2. Look for original_task (even if closing tag was truncated by field limits)
+    for entry in lines:
+        if not isinstance(entry, dict):
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str):
+            continue
+        if "<original_task>" in content:
+            m = re.search(r"<original_task>\s*(.*?)(?:</original_task>|\n\n|$)", content, re.DOTALL)
+            if m:
+                lines_text = [l.strip() for l in m.group(1).split("\n") if l.strip()]
+                if lines_text:
+                    clean = re.sub(r"<[^>]+>", "", lines_text[0]).strip()
+                    if clean:
+                        return clean[:100]
+        if "content=" in content:
+            m = re.search(r"content=(?:<original_task>)?\s*(.*?)(?:\n|$)", content)
+            if m:
+                val = re.sub(r"<[^>]+>", "", m.group(1)).strip()
+                if val:
+                    return val[:100]
+
+    # 3. Fallback to first non-empty content line without metadata tags
+    for entry in lines:
+        if not isinstance(entry, dict):
+            continue
+        content = entry.get("content")
+        if not isinstance(content, str):
+            continue
+        lines_text = [re.sub(r"<[^>]+>", "", l).strip() for l in content.split("\n") if l.strip()]
+        lines_text = [l for l in lines_text if l and not l.startswith("[Message]")]
+        if lines_text:
+            return lines_text[0][:100]
+
+    return "Antigravity Session"
+
+
+def process_antigravity_entry(entry, conv_id, title, cwd):
+    if not isinstance(entry, dict):
+        return True
+    if entry.get("source") != "MODEL" or entry.get("status") != "DONE":
+        return True
+
+    input_tokens = entry.get("input_tokens")
+    output_tokens = entry.get("output_tokens")
+    if input_tokens is None and output_tokens is None:
+        return True
+
+    try:
+        input_tokens = int(input_tokens or 0)
+    except (ValueError, TypeError):
+        input_tokens = 0
+
+    try:
+        output_tokens = int(output_tokens or 0)
+    except (ValueError, TypeError):
+        output_tokens = 0
+
+    try:
+        cache_read = int(entry.get("cache_read_tokens") or 0)
+    except (ValueError, TypeError):
+        cache_read = 0
+
+    model = entry.get("model")
+    if not isinstance(model, str) or not model:
+        model = "gemini"
+
+    agent_state = "idle"
+    if entry.get("tool_calls"):
+        agent_state = "tool_use"
+
+    total_input = input_tokens + cache_read
+    context_limit = 1048576
+    context_size = max(context_limit, total_input + output_tokens)
+
+    payload = {
+        "agent": "antigravity",
+        "source": "antigravity",
+        "product": "antigravity-app",
+        "session_id": conv_id,
+        "conversation_id": conv_id,
+        "conversation_title": title,
+        "title": title,
+        "cwd": cwd or os.getcwd(),
+        "model": {"id": model, "display_name": model},
+        "agent_state": agent_state,
+        "context_window": {
+            "total_input_tokens": total_input,
+            "total_output_tokens": output_tokens,
+            "context_window_size": context_size,
+            "used_percentage": min(100.0, ((total_input + output_tokens) / context_size) * 100.0),
+            "current_usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_input_tokens": cache_read,
+            },
+        },
+    }
+    return post(payload)
+
+
+def poll_antigravity(state):
+    if not os.path.exists(ANTIGRAVITY_BRAIN_DIR):
+        return
+
+    offsets = state.setdefault("antigravity_file_offsets", {})
+    cached_titles = state.setdefault("antigravity_titles", {})
+
+    try:
+        entries = sorted(os.listdir(ANTIGRAVITY_BRAIN_DIR))
+    except Exception:
+        return
+
+    for conv_id in entries:
+        conv_dir = os.path.join(ANTIGRAVITY_BRAIN_DIR, conv_id)
+        if not os.path.isdir(conv_dir):
+            continue
+
+        transcript_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript.jsonl")
+        if not os.path.isfile(transcript_path):
+            continue
+
+        try:
+            with open(transcript_path, "r", encoding="utf-8") as f:
+                lines = [line.strip() for line in f if line.strip()]
+
+            last_read = offsets.get(transcript_path, 0)
+            if last_read > len(lines):
+                # File was truncated or rotated mid-session; reset offset to reread
+                last_read = 0
+                offsets[transcript_path] = 0
+
+            if last_read >= len(lines):
+                continue
+
+            db_title, cwd = get_antigravity_metadata(conv_id)
+            title = db_title or cached_titles.get(conv_id)
+
+            if not title:
+                parsed_for_title = []
+                for line_str in lines:
+                    try:
+                        parsed_for_title.append(json.loads(line_str))
+                    except Exception:
+                        parsed_for_title.append(None)
+                title = extract_fallback_title(parsed_for_title)
+
+            if title and title != "Antigravity Session":
+                cached_titles[conv_id] = title
+
+            last_processed = last_read
+            for i in range(last_read, len(lines)):
+                try:
+                    entry = json.loads(lines[i])
+                except Exception:
+                    # If the trailing line is partially written / flushed mid-write,
+                    # stop without advancing offset past it so the next cycle can parse it.
+                    if i == len(lines) - 1:
+                        break
+                    # Skip corrupt line in the middle of file
+                    last_processed = i + 1
+                    continue
+
+                if isinstance(entry, dict) and entry.get("source") == "MODEL" and entry.get("status") == "DONE":
+                    sent = process_antigravity_entry(entry, conv_id, title, cwd)
+                    if not sent:
+                        # Server unreachable; record current progress and exit poller cycle early
+                        offsets[transcript_path] = last_processed
+                        return
+                last_processed = i + 1
+
+            offsets[transcript_path] = last_processed
+        except Exception:
+            pass
+
+
+def run_all(state):
+    poll_codex(state)
+    poll_opencode(state)
+    poll_claude(state)
+    poll_grok(state)
+    poll_antigravity(state)
+
+
 def main():
+    import sys
+    run_once = "--once" in sys.argv
     while True:
         state = load_state()
-        poll_codex(state)
-        poll_opencode(state)
-        poll_claude(state)
-        poll_grok(state)
+        run_all(state)
         save_state(state)
+        if run_once:
+            break
         time.sleep(5)
 
 

@@ -12,6 +12,8 @@ const PRICING_TABLE = {
     'claude-3-5-haiku':  { input: 0.80, output: 4.00, cache_read: 0.08, provider: 'Anthropic' },
 
     // Google Models
+    'gemini-3.8-pro':    { input: 1.25, output: 10.00, cache_read: 0.3125, provider: 'Google' },
+    'gemini-3.8-flash':  { input: 0.15, output: 0.60, cache_read: 0.0375, provider: 'Google' },
     'gemini-2.5-pro':    { input: 1.25, output: 10.00, cache_read: 0.3125, provider: 'Google' },
     'gemini-2.5-flash':  { input: 0.15, output: 0.60, cache_read: 0.0375, provider: 'Google' },
     'gemini-2.0-flash':  { input: 0.10, output: 0.40, cache_read: 0.025, provider: 'Google' },
@@ -88,9 +90,11 @@ function resolvePricing(modelName) {
 
     if (name.includes('gemini')) {
         if (name.includes('pro')) {
+            if (name.includes('3.8') || name.includes('3-8') || name.includes('3.0') || name.includes('3-0')) return PRICING_TABLE['gemini-3.8-pro'];
             if (name.includes('2.5') || name.includes('2-5')) return PRICING_TABLE['gemini-2.5-pro'];
             return PRICING_TABLE['gemini-1.5-pro'];
         }
+        if (name.includes('3.8') || name.includes('3-8') || name.includes('3.0') || name.includes('3-0')) return PRICING_TABLE['gemini-3.8-flash'];
         if (name.includes('2.5') || name.includes('2-5')) return PRICING_TABLE['gemini-2.5-flash'];
         if (name.includes('2.0') || name.includes('2-0')) return PRICING_TABLE['gemini-2.0-flash'];
         return PRICING_TABLE['gemini-1.5-flash'];

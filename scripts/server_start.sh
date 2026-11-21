@@ -31,6 +31,9 @@ fi
 
 # 2. Check if already responding
 if curl -s --max-time 1 http://localhost:4000/api/state >/dev/null 2>&1; then
+    if ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
+        nohup python3 "$BASE_DIR/boros-agent-poller.py" >> "$BASE_DIR/poller_stdout.log" 2>> "$BASE_DIR/poller_stderr.log" &
+    fi
     open -g "swiftbar://refreshPlugin?name=agy_swiftbar.5s.py" 2>/dev/null || true
     exit 0
 fi
@@ -47,6 +50,11 @@ fi
 # 4. Start dashboard server detached in a new session
 cd "$BASE_DIR"
 python3 -c "import subprocess, sys; p = subprocess.Popen([sys.argv[1], 'dashboard_server.js'], cwd=sys.argv[2], start_new_session=True, stdin=subprocess.DEVNULL, stdout=open('server_stdout.log', 'a'), stderr=open('server_stderr.log', 'a')); open(sys.argv[3], 'w').write(str(p.pid))" "$NODE_BIN" "$BASE_DIR" "$PID_FILE"
+
+# Start poller daemon if not already running
+if ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
+    nohup python3 "$BASE_DIR/boros-agent-poller.py" >> "$BASE_DIR/poller_stdout.log" 2>> "$BASE_DIR/poller_stderr.log" &
+fi
 
 # 5. Wait up to 3 seconds for server to come online
 for _ in $(seq 1 15); do
