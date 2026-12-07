@@ -9,7 +9,9 @@ const PORT = process.env.BOROS_PORT || 4000;
 const DB_FILE = path.join(__dirname, 'history_log.json');
 const CODEX_DB = path.join(process.env.HOME || '', '.codex', 'logs_2.sqlite');
 const CODEX_STATE_DB = path.join(process.env.HOME || '', '.codex', 'state_5.sqlite');
+const CODEX_SESSIONS_DIR = path.join(process.env.HOME || '', '.codex', 'sessions');
 const OPENCODE_DB = path.join(process.env.HOME || '', '.local', 'share', 'opencode', 'opencode.db');
+const ANTIGRAVITY_BRAIN_DIR = path.join(process.env.HOME || '', '.gemini', 'antigravity', 'brain');
 
 // Latest state keyed by source/session so multiple agents can coexist.
 let latestStates = {};
@@ -22,12 +24,17 @@ const pollState = {
     codexLastLogId: 0,
     codexDbMtime: 0,
     codexStateDbMtime: 0,
+    codexSessionOffsets: {},
+    codexSessionMtimes: {},
+    codexSessionMeta: {},
     opencodeLastTime: 0,
     opencodeDbMtime: 0,
     claudeFileOffsets: {},
     claudeFileMtimes: {},
     codexThreadTokens: {},
     antigravityLastMtime: 0,
+    antigravityFileOffsets: {},
+    antigravityFileMtimes: {},
     grokLastLine: 0,
     grokLastMtime: 0,
     grokSessionTokens: {}
@@ -63,12 +70,17 @@ function loadStateFromDisk() {
             if (savedPoll.codexLastLogId) pollState.codexLastLogId = savedPoll.codexLastLogId;
             if (savedPoll.codexDbMtime) pollState.codexDbMtime = savedPoll.codexDbMtime;
             if (savedPoll.codexStateDbMtime) pollState.codexStateDbMtime = savedPoll.codexStateDbMtime;
+            if (savedPoll.codexSessionOffsets) pollState.codexSessionOffsets = savedPoll.codexSessionOffsets;
+            if (savedPoll.codexSessionMtimes) pollState.codexSessionMtimes = savedPoll.codexSessionMtimes;
+            if (savedPoll.codexSessionMeta) pollState.codexSessionMeta = savedPoll.codexSessionMeta;
             if (savedPoll.opencodeLastTime) pollState.opencodeLastTime = savedPoll.opencodeLastTime;
             if (savedPoll.opencodeDbMtime) pollState.opencodeDbMtime = savedPoll.opencodeDbMtime;
             if (savedPoll.claudeFileOffsets) pollState.claudeFileOffsets = savedPoll.claudeFileOffsets;
             if (savedPoll.claudeFileMtimes) pollState.claudeFileMtimes = savedPoll.claudeFileMtimes;
             if (savedPoll.codexThreadTokens) pollState.codexThreadTokens = savedPoll.codexThreadTokens;
             if (savedPoll.antigravityLastMtime) pollState.antigravityLastMtime = savedPoll.antigravityLastMtime;
+            if (savedPoll.antigravityFileOffsets) pollState.antigravityFileOffsets = savedPoll.antigravityFileOffsets;
+            if (savedPoll.antigravityFileMtimes) pollState.antigravityFileMtimes = savedPoll.antigravityFileMtimes;
             if (savedPoll.grokLastLine) pollState.grokLastLine = savedPoll.grokLastLine;
             if (savedPoll.grokLastMtime) pollState.grokLastMtime = savedPoll.grokLastMtime;
             if (savedPoll.grokSessionTokens) pollState.grokSessionTokens = savedPoll.grokSessionTokens;
@@ -96,6 +108,7 @@ function normalizeSource(payload) {
 function getDisplaySource(source) {
     const map = {
         codex: 'Codex',
+        'codex-desktop': 'Codex Desktop',
         opencode: 'OpenCode',
         agy: 'Agy',
         claudecode: 'Claude Code',
@@ -337,16 +350,183 @@ function parseIntKv(body, key) {
     return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function listJsonlFiles(dir, maxDepth = 4, depth = 0) {
+    if (depth > maxDepth || !fs.existsSync(dir)) return [];
+    const results = [];
+    try {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                results.push(...listJsonlFiles(fullPath, maxDepth, depth + 1));
+            } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+                results.push(fullPath);
+            }
+        }
+    } catch {}
+    return results;
+}
+
+function emitCodexTokenCount(info, meta, fallbackId) {
+    const total = info.total_token_usage || {};
+    const last = info.last_token_usage || {};
+    const totalIn = Number(total.input_tokens) || 0;
+    const totalOut = Number(total.output_tokens) || 0;
+    const totalTokens = Number(total.total_tokens) || (totalIn + totalOut);
+    if (totalTokens <= (meta.lastTotalTokens || 0)) return false;
+
+    const lastIn = Number(last.input_tokens) || 0;
+    const lastOut = Number(last.output_tokens) || 0;
+    const lastCache = Number(last.cached_input_tokens) || 0;
+    const nonCachedLastIn = Math.max(0, lastIn - lastCache);
+    if (nonCachedLastIn === 0 && lastOut === 0 && lastCache === 0) return false;
+
+    meta.lastTotalTokens = totalTokens;
+    const isDesktop = /desktop/i.test(meta.originator || '');
+    const agent = isDesktop ? 'codex-desktop' : 'codex';
+    const sessionId = meta.sessionId || fallbackId;
+    const model = meta.model || 'codex';
+    const ctxWindow = Number(info.model_context_window) || Math.max(totalIn + totalOut, 200000);
+
+    processPayload({
+        agent,
+        source: agent,
+        product: agent,
+        session_id: sessionId,
+        conversation_id: sessionId,
+        cwd: meta.cwd || __dirname,
+        model: { id: model, display_name: model },
+        agent_state: 'idle',
+        context_window: {
+            total_input_tokens: totalIn,
+            total_output_tokens: totalOut,
+            context_window_size: ctxWindow,
+            used_percentage: Math.min(100, ((lastIn + lastOut) / Math.max(ctxWindow, 1)) * 100),
+            current_usage: {
+                input_tokens: nonCachedLastIn,
+                output_tokens: lastOut,
+                cache_read_input_tokens: lastCache
+            }
+        }
+    });
+    return true;
+}
+
+function pollCodexSessions() {
+    const trackedThreads = new Set();
+    if (!fs.existsSync(CODEX_SESSIONS_DIR)) return trackedThreads;
+
+    pollState.codexSessionOffsets = pollState.codexSessionOffsets || {};
+    pollState.codexSessionMtimes = pollState.codexSessionMtimes || {};
+    pollState.codexSessionMeta = pollState.codexSessionMeta || {};
+
+    const RECENT_MS = 5 * 60 * 1000;
+    const now = Date.now();
+    const files = listJsonlFiles(CODEX_SESSIONS_DIR, 4);
+
+    for (const filePath of files) {
+        const meta = pollState.codexSessionMeta[filePath] || {};
+        if (meta.sessionId) trackedThreads.add(meta.sessionId);
+
+        let stats;
+        try {
+            stats = fs.statSync(filePath);
+        } catch {
+            continue;
+        }
+
+        const lastMtime = pollState.codexSessionMtimes[filePath] || 0;
+        if (lastMtime > 0 && stats.mtimeMs <= lastMtime) continue;
+
+        try {
+            const lines = fs.readFileSync(filePath, 'utf8').split('\n').filter(Boolean);
+            let lastRead = pollState.codexSessionOffsets[filePath] || 0;
+            if (lastRead > lines.length) {
+                lastRead = 0;
+                meta.lastTotalTokens = 0;
+            }
+
+            const fallbackId = path.basename(filePath, '.jsonl');
+            if (lastRead === 0) {
+                let latestInfo = null;
+                for (let i = 0; i < lines.length; i++) {
+                    try {
+                        const obj = JSON.parse(lines[i]);
+                        const pl = obj.payload || {};
+                        if (obj.type === 'session_meta') {
+                            if (pl.id) meta.sessionId = pl.id;
+                            if (pl.originator) meta.originator = pl.originator;
+                            if (pl.cwd) meta.cwd = pl.cwd;
+                        } else if (obj.type === 'turn_context') {
+                            if (pl.model) meta.model = pl.model;
+                            if (pl.cwd) meta.cwd = pl.cwd;
+                        } else if (obj.type === 'event_msg' && pl.type === 'token_count' && pl.info) {
+                            latestInfo = pl.info;
+                        }
+                    } catch {}
+                }
+                if (latestInfo) {
+                    if ((now - stats.mtimeMs) < RECENT_MS) {
+                        emitCodexTokenCount(latestInfo, meta, fallbackId);
+                    } else {
+                        const t = latestInfo.total_token_usage || {};
+                        meta.lastTotalTokens = Number(t.total_tokens) || ((Number(t.input_tokens) || 0) + (Number(t.output_tokens) || 0));
+                    }
+                }
+                pollState.codexSessionOffsets[filePath] = lines.length;
+            } else {
+                let lastProcessed = lastRead;
+                for (let i = lastRead; i < lines.length; i++) {
+                    let obj;
+                    try {
+                        obj = JSON.parse(lines[i]);
+                    } catch {
+                        if (i === lines.length - 1) break;
+                        lastProcessed = i + 1;
+                        continue;
+                    }
+                    const pl = obj.payload || {};
+                    if (obj.type === 'session_meta') {
+                        if (pl.id) meta.sessionId = pl.id;
+                        if (pl.originator) meta.originator = pl.originator;
+                        if (pl.cwd) meta.cwd = pl.cwd;
+                    } else if (obj.type === 'turn_context') {
+                        if (pl.model) meta.model = pl.model;
+                        if (pl.cwd) meta.cwd = pl.cwd;
+                    } else if (obj.type === 'event_msg' && pl.type === 'token_count' && pl.info) {
+                        emitCodexTokenCount(pl.info, meta, fallbackId);
+                    }
+                    lastProcessed = i + 1;
+                }
+                pollState.codexSessionOffsets[filePath] = lastProcessed;
+            }
+
+            pollState.codexSessionMeta[filePath] = meta;
+            if (meta.sessionId) trackedThreads.add(meta.sessionId);
+            pollState.codexSessionMtimes[filePath] = stats.mtimeMs;
+            pollStateDirty = true;
+        } catch {}
+    }
+
+    return trackedThreads;
+}
+
 function pollCodex() {
-    // 1. Poll from state_5.sqlite if exists (new Codex versions)
+    // 0. Poll rollout JSONL sessions first (Codex Desktop & CLI exact token breakdown)
+    const trackedSessionThreads = pollCodexSessions();
+
+    // 1. Poll from state_5.sqlite as fallback for threads without rollout files
     if (fs.existsSync(CODEX_STATE_DB)) {
         try {
-            const stats = fs.statSync(CODEX_STATE_DB);
+            let latestMtime = fs.statSync(CODEX_STATE_DB).mtimeMs;
+            const walPath = `${CODEX_STATE_DB}-wal`;
+            if (fs.existsSync(walPath)) {
+                latestMtime = Math.max(latestMtime, fs.statSync(walPath).mtimeMs);
+            }
             const lastMtime = pollState.codexStateDbMtime || 0;
-            if (!lastMtime || stats.mtimeMs > lastMtime) {
-                pollState.codexStateDbMtime = stats.mtimeMs;
+            if (!lastMtime || latestMtime > lastMtime) {
+                pollState.codexStateDbMtime = latestMtime;
                 pollStateDirty = true;
-                const query = "select id, model, tokens_used, cwd from threads where tokens_used > 0";
+                const query = "select id, model, tokens_used, cwd, originator from threads where tokens_used > 0";
                 sqliteJson(CODEX_STATE_DB, query, (err, rows) => {
                     if (err || !rows || !rows.length) return;
 
@@ -356,9 +536,13 @@ function pollCodex() {
 
                     rows.forEach(row => {
                         const threadId = row.id;
+                        if (trackedSessionThreads.has(threadId)) return;
+
                         const tokensUsed = parseInt(row.tokens_used) || 0;
                         const model = row.model || 'codex';
                         const cwd = row.cwd || __dirname;
+                        const isDesktop = /desktop/i.test(row.originator || '');
+                        const agent = isDesktop ? 'codex-desktop' : 'codex';
 
                         const prevTokens = pollState.codexThreadTokens[threadId];
 
@@ -372,9 +556,9 @@ function pollCodex() {
                             pollState.codexThreadTokens[threadId] = tokensUsed;
 
                             processPayload({
-                                agent: 'codex',
-                                source: 'codex',
-                                product: 'codex',
+                                agent: agent,
+                                source: agent,
+                                product: agent,
                                 session_id: threadId,
                                 conversation_id: threadId,
                                 cwd: cwd,
@@ -646,7 +830,118 @@ function processClaudeLine(parsed) {
     });
 }
 
+function emitAntigravityAppEntry(entry, convId) {
+    const inputTokens = Number(entry.input_tokens) || 0;
+    const outputTokens = Number(entry.output_tokens) || 0;
+    const cacheRead = Number(entry.cache_read_tokens) || 0;
+    if (inputTokens === 0 && outputTokens === 0 && cacheRead === 0) return;
+
+    const model = (typeof entry.model === 'string' && entry.model) ? entry.model : 'gemini';
+    const agentState = (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) ? 'tool_use' : 'idle';
+    const totalInput = inputTokens + cacheRead;
+    const contextLimit = 1048576;
+    const contextSize = Math.max(contextLimit, totalInput + outputTokens);
+
+    processPayload({
+        agent: 'antigravity-app',
+        source: 'antigravity-app',
+        product: 'antigravity-app',
+        session_id: convId,
+        conversation_id: convId,
+        cwd: __dirname,
+        model: { id: model, display_name: model },
+        agent_state: agentState,
+        context_window: {
+            total_input_tokens: totalInput,
+            total_output_tokens: outputTokens,
+            context_window_size: contextSize,
+            used_percentage: Math.min(100, ((totalInput + outputTokens) / contextSize) * 100),
+            current_usage: {
+                input_tokens: inputTokens,
+                output_tokens: outputTokens,
+                cache_read_input_tokens: cacheRead
+            }
+        }
+    });
+}
+
+function pollAntigravityApp() {
+    if (!fs.existsSync(ANTIGRAVITY_BRAIN_DIR)) return;
+
+    pollState.antigravityFileOffsets = pollState.antigravityFileOffsets || {};
+    pollState.antigravityFileMtimes = pollState.antigravityFileMtimes || {};
+
+    const RECENT_MS = 5 * 60 * 1000;
+    const now = Date.now();
+
+    let convIds;
+    try {
+        convIds = fs.readdirSync(ANTIGRAVITY_BRAIN_DIR);
+    } catch {
+        return;
+    }
+
+    for (const convId of convIds) {
+        const transcriptPath = path.join(ANTIGRAVITY_BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
+        let stats;
+        try {
+            stats = fs.statSync(transcriptPath);
+            if (!stats.isFile()) continue;
+        } catch {
+            continue;
+        }
+
+        const lastMtime = pollState.antigravityFileMtimes[transcriptPath] || 0;
+        if (lastMtime > 0 && stats.mtimeMs <= lastMtime) continue;
+
+        try {
+            const lines = fs.readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
+            let lastRead = pollState.antigravityFileOffsets[transcriptPath] || 0;
+            if (lastRead > lines.length) lastRead = 0;
+
+            if (lastRead === 0) {
+                pollState.antigravityFileOffsets[transcriptPath] = lines.length;
+                if ((now - stats.mtimeMs) < RECENT_MS) {
+                    for (let i = lines.length - 1; i >= 0; i--) {
+                        try {
+                            const entry = JSON.parse(lines[i]);
+                            if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
+                                emitAntigravityAppEntry(entry, convId);
+                                break;
+                            }
+                        } catch {}
+                    }
+                }
+            } else {
+                let lastProcessed = lastRead;
+                for (let i = lastRead; i < lines.length; i++) {
+                    let entry;
+                    try {
+                        entry = JSON.parse(lines[i]);
+                    } catch {
+                        if (i === lines.length - 1) break;
+                        lastProcessed = i + 1;
+                        continue;
+                    }
+                    if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
+                        emitAntigravityAppEntry(entry, convId);
+                    }
+                    lastProcessed = i + 1;
+                }
+                pollState.antigravityFileOffsets[transcriptPath] = lastProcessed;
+            }
+
+            pollState.antigravityFileMtimes[transcriptPath] = stats.mtimeMs;
+            pollStateDirty = true;
+        } catch {}
+    }
+}
+
 function pollAntigravity() {
+    // 1. Antigravity App transcripts (~/.gemini/antigravity/brain/*/transcript.jsonl)
+    pollAntigravityApp();
+
+    // 2. Antigravity CLI status file
     const AGY_STATUS_FILE = path.join(process.env.HOME || '', '.gemini', 'antigravity-cli', 'agy_status.json');
     if (!fs.existsSync(AGY_STATUS_FILE)) return;
 
@@ -950,5 +1245,5 @@ server.listen(PORT, () => {
     console.log(`[Dashboard Server] Running at http://localhost:${PORT}`);
     console.log(`[Dashboard Server] ${history.length} in-memory events loaded.`);
     pollAgentDatabases();
-    setInterval(pollAgentDatabases, 10000);
+    setInterval(pollAgentDatabases, 5000);
 });

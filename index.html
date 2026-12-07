@@ -497,6 +497,7 @@
         function getDisplaySource(source) {
             const map = {
                 codex: 'Codex',
+                'codex-desktop': 'Codex Desktop',
                 opencode: 'OpenCode',
                 agy: 'Agy',
                 claudecode: 'Claude Code',
@@ -521,7 +522,7 @@
             other:       { inp: '#ff991a', out: '#f2454d' }
         };
         const PROVIDER_ALIAS = {
-            claude: 'claude', claudecode: 'claude', codex: 'codex', grok: 'grok', opencode: 'opencode',
+            claude: 'claude', claudecode: 'claude', codex: 'codex', 'codex-desktop': 'codex', grok: 'grok', opencode: 'opencode',
             terminal: 'antigravity', agy: 'antigravity', antigravity: 'antigravity', 'antigravity-app': 'antigravity', code: 'antigravity', sdk: 'antigravity'
         };
         function providerTone(key) { return PROVIDER_TONES[PROVIDER_ALIAS[(key || '').toLowerCase()] || 'other']; }
@@ -1059,7 +1060,8 @@
                 const projName = getProjectName(evt.cwd);
 
                 const source = getDisplaySource(getSourceKey(evt));
-                const prodClass = getSourceKey(evt) === 'codex' ? 'prod-ide' : 'prod-cli';
+                const srcKey = getSourceKey(evt);
+                const prodClass = (srcKey === 'codex' || srcKey === 'codex-desktop' || srcKey === 'antigravity-app') ? 'prod-ide' : 'prod-cli';
                 const prod = { name: source, class: prodClass };
                 const prodBadge = `<span class="badge ${prod.class}"><span class="pdot" style="--dot:${providerColor(getSourceKey(evt))}"></span>${prod.name}</span>`;
 

@@ -11,6 +11,7 @@ STATE_FILE = os.path.join(ROOT, ".boros_poller_state.json")
 SERVER_URL = "http://localhost:4000/api/metadata"
 CODEX_DB = os.path.expanduser("~/.codex/logs_2.sqlite")
 CODEX_STATE_DB = os.path.expanduser("~/.codex/state_5.sqlite")
+CODEX_SESSIONS_DIR = os.path.expanduser("~/.codex/sessions")
 OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 GROK_LOG = os.path.expanduser("~/.grok/logs/unified.jsonl")
 ANTIGRAVITY_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
@@ -63,20 +64,141 @@ def parse_int(body, key):
         return 0
 
 
+def emit_codex_token_count(info, meta, fallback_id):
+    total = info.get("total_token_usage") or {}
+    last = info.get("last_token_usage") or {}
+    total_in = int(total.get("input_tokens") or 0)
+    total_out = int(total.get("output_tokens") or 0)
+    total_tokens = int(total.get("total_tokens") or (total_in + total_out))
+    if total_tokens <= int(meta.get("last_total_tokens") or 0):
+        return True
+
+    last_in = int(last.get("input_tokens") or 0)
+    last_out = int(last.get("output_tokens") or 0)
+    last_cache = int(last.get("cached_input_tokens") or 0)
+    non_cached_last_in = max(0, last_in - last_cache)
+    if non_cached_last_in == 0 and last_out == 0 and last_cache == 0:
+        return True
+
+    originator = meta.get("originator") or ""
+    agent = "codex-desktop" if "desktop" in originator.lower() else "codex"
+    session_id = meta.get("session_id") or fallback_id
+    model = meta.get("model") or "codex"
+    ctx_window = int(info.get("model_context_window") or max(total_in + total_out, 200000))
+
+    sent = post({
+        "agent": agent,
+        "source": agent,
+        "product": agent,
+        "session_id": session_id,
+        "conversation_id": session_id,
+        "cwd": meta.get("cwd") or os.getcwd(),
+        "model": {"id": model, "display_name": model},
+        "agent_state": "idle",
+        "context_window": {
+            "total_input_tokens": total_in,
+            "total_output_tokens": total_out,
+            "context_window_size": ctx_window,
+            "used_percentage": min(100.0, ((last_in + last_out) / max(ctx_window, 1)) * 100.0),
+            "current_usage": {
+                "input_tokens": non_cached_last_in,
+                "output_tokens": last_out,
+                "cache_read_input_tokens": last_cache,
+            },
+        },
+    })
+    if sent:
+        meta["last_total_tokens"] = total_tokens
+    return sent
+
+
+def poll_codex_sessions(state):
+    tracked = set()
+    if not os.path.exists(CODEX_SESSIONS_DIR):
+        return tracked
+
+    offsets = state.setdefault("codex_session_offsets", {})
+    metas = state.setdefault("codex_session_meta", {})
+
+    for root_dir, _, filenames in os.walk(CODEX_SESSIONS_DIR):
+        for fname in sorted(filenames):
+            if not fname.endswith(".jsonl"):
+                continue
+            fpath = os.path.join(root_dir, fname)
+            meta = metas.setdefault(fpath, {})
+            if meta.get("session_id"):
+                tracked.add(meta["session_id"])
+
+            try:
+                with open(fpath, "r", encoding="utf-8") as handle:
+                    lines = [line.strip() for line in handle if line.strip()]
+            except Exception:
+                continue
+
+            last_read = int(offsets.get(fpath, 0))
+            if last_read > len(lines):
+                last_read = 0
+                meta["last_total_tokens"] = 0
+            if last_read >= len(lines):
+                continue
+
+            fallback_id = os.path.splitext(fname)[0]
+            last_processed = last_read
+            for i in range(last_read, len(lines)):
+                try:
+                    obj = json.loads(lines[i])
+                except Exception:
+                    if i == len(lines) - 1:
+                        break
+                    last_processed = i + 1
+                    continue
+
+                t = obj.get("type")
+                pl = obj.get("payload") or {}
+                if t == "session_meta":
+                    if pl.get("id"):
+                        meta["session_id"] = pl["id"]
+                    if pl.get("originator"):
+                        meta["originator"] = pl["originator"]
+                    if pl.get("cwd"):
+                        meta["cwd"] = pl["cwd"]
+                elif t == "turn_context":
+                    if pl.get("model"):
+                        meta["model"] = pl["model"]
+                    if pl.get("cwd"):
+                        meta["cwd"] = pl["cwd"]
+                elif t == "event_msg" and pl.get("type") == "token_count" and pl.get("info"):
+                    if not emit_codex_token_count(pl["info"], meta, fallback_id):
+                        offsets[fpath] = last_processed
+                        return tracked
+                last_processed = i + 1
+
+            offsets[fpath] = last_processed
+            if meta.get("session_id"):
+                tracked.add(meta["session_id"])
+
+    return tracked
+
+
 def poll_codex(state):
-    # 1. Poll from state_5.sqlite if exists
+    # 0. Poll rollout JSONL sessions (Codex Desktop & CLI exact token breakdown)
+    tracked_threads = poll_codex_sessions(state)
+
+    # 1. Poll from state_5.sqlite as fallback
     if os.path.exists(CODEX_STATE_DB):
         if "codex_thread_tokens" not in state:
             state["codex_thread_tokens"] = {}
 
         try:
             conn = sqlite3.connect(f"file:{CODEX_STATE_DB}?mode=ro", uri=True)
-            rows = conn.execute("select id, model, tokens_used, cwd from threads where tokens_used > 0").fetchall()
+            rows = conn.execute("select id, model, tokens_used, cwd, originator from threads where tokens_used > 0").fetchall()
             conn.close()
         except Exception:
             rows = []
 
-        for thread_id, model, tokens_used, cwd in rows:
+        for thread_id, model, tokens_used, cwd, originator in rows:
+            if thread_id in tracked_threads:
+                continue
             tokens_used = int(tokens_used or 0)
             prev_tokens = state["codex_thread_tokens"].get(thread_id)
 
@@ -87,11 +209,12 @@ def poll_codex(state):
             if tokens_used > prev_tokens:
                 diff = tokens_used - prev_tokens
                 state["codex_thread_tokens"][thread_id] = tokens_used
+                agent = "codex-desktop" if "desktop" in (originator or "").lower() else "codex"
 
                 post({
-                    "agent": "codex",
-                    "source": "codex",
-                    "product": "codex",
+                    "agent": agent,
+                    "source": agent,
+                    "product": agent,
                     "session_id": thread_id,
                     "conversation_id": thread_id,
                     "cwd": cwd or os.getcwd(),

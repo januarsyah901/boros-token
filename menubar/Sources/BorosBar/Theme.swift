@@ -24,7 +24,7 @@ enum Provider: String {
     init(raw: String) {
         switch raw.lowercased() {
         case "claude", "claudecode": self = .claude
-        case "codex": self = .codex
+        case "codex", "codex-desktop": self = .codex
         case "grok": self = .grok
         case "terminal", "agy", "antigravity", "antigravity-app", "code": self = .antigravity
         case "opencode": self = .opencode
@@ -71,7 +71,7 @@ enum AgentNames {
     static let labels: [String: String] = [
         "terminal": "Antigravity CLI", "agy": "Agy CLI", "antigravity": "Antigravity",
         "antigravity-app": "Antigravity App",
-        "code": "Antigravity IDE", "codex": "Codex", "opencode": "OpenCode",
+        "code": "Antigravity IDE", "codex": "Codex", "codex-desktop": "Codex Desktop", "opencode": "OpenCode",
         "claudecode": "Claude Code", "claude": "Claude Code", "grok": "Grok",
     ]
     static func label(_ raw: String) -> String {
