@@ -2,6 +2,8 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+const { DatabaseSync } = require('node:sqlite');
+const { fileURLToPath } = require('url');
 const { dbInstance } = require('./db');
 const { PRICING_TABLE, resolvePricing, calculateCost } = require('./pricing_registry');
 
@@ -12,6 +14,8 @@ const CODEX_STATE_DB = path.join(process.env.HOME || '', '.codex', 'state_5.sqli
 const CODEX_SESSIONS_DIR = path.join(process.env.HOME || '', '.codex', 'sessions');
 const OPENCODE_DB = path.join(process.env.HOME || '', '.local', 'share', 'opencode', 'opencode.db');
 const ANTIGRAVITY_BRAIN_DIR = path.join(process.env.HOME || '', '.gemini', 'antigravity', 'brain');
+const ANTIGRAVITY_DB = path.join(process.env.HOME || '', '.gemini', 'antigravity', 'conversation_summaries.db');
+const antigravityMetaCache = {};
 
 // Latest state keyed by source/session so multiple agents can coexist.
 let latestStates = {};
@@ -35,6 +39,7 @@ const pollState = {
     antigravityLastMtime: 0,
     antigravityFileOffsets: {},
     antigravityFileMtimes: {},
+    antigravitySessionTotals: {},
     grokLastLine: 0,
     grokLastMtime: 0,
     grokSessionTokens: {}
@@ -53,10 +58,10 @@ function loadStateFromDisk() {
             latestStates = parsed.latestStates || {};
             history = parsed.history || [];
 
-            // Downgrade stale working states (> 2 min old) to idle on startup
+            // Downgrade stale active states (> 2 min old) to idle on startup
             const now = Date.now();
             Object.values(latestStates).forEach(s => {
-                if (s.agent_state === 'working' && (now - new Date(s._receivedAt || 0).getTime()) > 2 * 60 * 1000) {
+                if ((s.agent_state === 'working' || s.agent_state === 'tool_use') && (now - new Date(s._receivedAt || 0).getTime()) > 2 * 60 * 1000) {
                     s.agent_state = 'idle';
                 }
             });
@@ -81,6 +86,7 @@ function loadStateFromDisk() {
             if (savedPoll.antigravityLastMtime) pollState.antigravityLastMtime = savedPoll.antigravityLastMtime;
             if (savedPoll.antigravityFileOffsets) pollState.antigravityFileOffsets = savedPoll.antigravityFileOffsets;
             if (savedPoll.antigravityFileMtimes) pollState.antigravityFileMtimes = savedPoll.antigravityFileMtimes;
+            if (savedPoll.antigravitySessionTotals) pollState.antigravitySessionTotals = savedPoll.antigravitySessionTotals;
             if (savedPoll.grokLastLine) pollState.grokLastLine = savedPoll.grokLastLine;
             if (savedPoll.grokLastMtime) pollState.grokLastMtime = savedPoll.grokLastMtime;
             if (savedPoll.grokSessionTokens) pollState.grokSessionTokens = savedPoll.grokSessionTokens;
@@ -126,7 +132,9 @@ function getDisplaySource(source) {
 function processPayload(payload) {
     const source = normalizeSource(payload);
 
-    payload._receivedAt = new Date().toISOString();
+    const receivedAt = payload._receivedAt || payload._eventTime || new Date().toISOString();
+    delete payload._eventTime;
+    payload._receivedAt = receivedAt;
     payload.source = source;
     payload.agent = payload.agent || source;
 
@@ -170,29 +178,36 @@ function saveStateToDisk() {
 // Load state
 loadStateFromDisk();
 
+function isActiveAgentState(state) {
+    return state === 'working' || state === 'tool_use';
+}
+
+function getReceivedAtMs(state) {
+    const ms = new Date(state?._receivedAt || 0).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+}
+
 // Compute the "best" latestState for display:
-// Pick the most recently received state that is actively working (received within 2 min),
-// OR the absolute most recent if all are idle.
+// Always pick the most recently received request across all agents.
+// Only break near-ties (within 2 seconds) in favor of active ('working' or 'tool_use') states.
 function computeBestState() {
     const all = Object.values(latestStates);
     if (all.length === 0) return latestState;
 
-    const now = Date.now();
-    const WORKING_TIMEOUT_MS = 2 * 60 * 1000;
+    const TIE_WINDOW_MS = 2000;
+    const sorted = [...all].sort((a, b) => getReceivedAtMs(b) - getReceivedAtMs(a));
+    const newest = sorted[0];
+    const newestMs = getReceivedAtMs(newest);
 
-    // Prefer states actively working (received within 2 minutes)
-    const working = all.filter(s => {
-        if (s.agent_state !== 'working') return false;
-        const rec = new Date(s._receivedAt || 0).getTime();
-        return (now - rec) < WORKING_TIMEOUT_MS;
-    });
-
-    if (working.length > 0) {
-        return working.sort((a, b) => new Date(b._receivedAt) - new Date(a._receivedAt))[0];
+    if (isActiveAgentState(newest.agent_state)) {
+        return newest;
     }
 
-    // Fall back to most recently received across all agents
-    return all.sort((a, b) => new Date(b._receivedAt) - new Date(a._receivedAt))[0] || latestState;
+    const activeTie = sorted.find(s =>
+        isActiveAgentState(s.agent_state) && (newestMs - getReceivedAtMs(s)) <= TIE_WINDOW_MS
+    );
+
+    return activeTie || newest || latestState;
 }
 
 // Broadcast to all connected SSE clients
@@ -223,7 +238,7 @@ function broadcast() {
 function addToHistory(state) {
     if (!state || !state.context_window) return;
 
-    const timestamp = new Date().toISOString();
+    const timestamp = state._receivedAt || new Date().toISOString();
     const currentInput = state.context_window.current_usage?.input_tokens || 0;
     const currentOutput = state.context_window.current_usage?.output_tokens || 0;
     const currentCacheRead = state.context_window.current_usage?.cache_read_input_tokens || 0;
@@ -830,7 +845,111 @@ function processClaudeLine(parsed) {
     });
 }
 
-function emitAntigravityAppEntry(entry, convId) {
+function getOrcaAgySessionsDirs() {
+    const home = process.env.HOME || '';
+    const candidates = [];
+    if (process.platform === 'darwin') {
+        candidates.push(path.join(home, 'Library', 'Application Support', 'orca', 'agy-sessions'));
+    }
+    if (process.env.XDG_CONFIG_HOME) {
+        candidates.push(path.join(process.env.XDG_CONFIG_HOME, 'orca', 'agy-sessions'));
+    }
+    candidates.push(path.join(home, '.config', 'orca', 'agy-sessions'));
+    return [...new Set(candidates.filter(Boolean))];
+}
+
+function getAntigravityBrainDirs() {
+    const dirs = [];
+    const seen = new Set();
+
+    const addDir = (dirPath) => {
+        if (!dirPath) return;
+        const resolved = path.resolve(dirPath);
+        if (seen.has(resolved)) return;
+        try {
+            if (fs.statSync(resolved).isDirectory()) {
+                seen.add(resolved);
+                dirs.push(resolved);
+            }
+        } catch {}
+    };
+
+    addDir(ANTIGRAVITY_BRAIN_DIR);
+
+    for (const sessionsRoot of getOrcaAgySessionsDirs()) {
+        try {
+            if (!fs.existsSync(sessionsRoot) || !fs.statSync(sessionsRoot).isDirectory()) continue;
+            for (const entry of fs.readdirSync(sessionsRoot)) {
+                addDir(path.join(sessionsRoot, entry, 'brain'));
+            }
+        } catch {}
+    }
+
+    return dirs;
+}
+
+function getAntigravityMetadata(convId, siblingDbPath) {
+    const cached = antigravityMetaCache[convId];
+    if (cached && cached.title && cached.cwd) return cached;
+
+    let title = cached?.title || null;
+    let cwd = cached?.cwd || null;
+    const candidates = [];
+    const seen = new Set();
+
+    for (const dbPath of [siblingDbPath, ANTIGRAVITY_DB]) {
+        if (!dbPath) continue;
+        const resolved = path.resolve(dbPath);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        candidates.push(dbPath);
+    }
+
+    for (const dbPath of candidates) {
+        if (title && cwd) break;
+        if (!fs.existsSync(dbPath)) continue;
+        let db = null;
+        try {
+            db = new DatabaseSync(dbPath, { readOnly: true });
+            const row = db.prepare(
+                'SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?'
+            ).get(convId);
+            if (row) {
+                if (!title && row.title && String(row.title).trim()) {
+                    title = String(row.title).trim();
+                }
+                if (!cwd && row.workspace_uris) {
+                    try {
+                        const uris = JSON.parse(row.workspace_uris);
+                        if (Array.isArray(uris) && uris[0]) {
+                            const u = String(uris[0]);
+                            if (u.startsWith('file://')) {
+                                try {
+                                    cwd = fileURLToPath(u);
+                                } catch {
+                                    cwd = decodeURIComponent(u.slice(7));
+                                }
+                            } else {
+                                cwd = u;
+                            }
+                        }
+                    } catch {}
+                }
+            }
+        } catch {} finally {
+            try {
+                if (db) db.close();
+            } catch {}
+        }
+    }
+
+    if (title || cwd) {
+        antigravityMetaCache[convId] = { title, cwd };
+    }
+    return { title, cwd };
+}
+
+function emitAntigravityAppEntry(entry, convId, opts = {}) {
     const inputTokens = Number(entry.input_tokens) || 0;
     const outputTokens = Number(entry.output_tokens) || 0;
     const cacheRead = Number(entry.cache_read_tokens) || 0;
@@ -838,107 +957,190 @@ function emitAntigravityAppEntry(entry, convId) {
 
     const model = (typeof entry.model === 'string' && entry.model) ? entry.model : 'gemini';
     const agentState = (Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) ? 'tool_use' : 'idle';
-    const totalInput = inputTokens + cacheRead;
+    const turnTotalIn = inputTokens + cacheRead;
     const contextLimit = 1048576;
-    const contextSize = Math.max(contextLimit, totalInput + outputTokens);
+    const contextSize = Math.max(contextLimit, turnTotalIn + outputTokens);
 
-    processPayload({
+    pollState.antigravitySessionTotals = pollState.antigravitySessionTotals || {};
+    const totals = pollState.antigravitySessionTotals[convId] || { totalIn: 0, totalOut: 0 };
+    if (opts.useExistingTotals) {
+        totals.totalIn = Math.max(Number(totals.totalIn) || 0, Number(opts.sumIn) || 0);
+        totals.totalOut = Math.max(Number(totals.totalOut) || 0, Number(opts.sumOut) || 0);
+    } else {
+        totals.totalIn = (Number(totals.totalIn) || 0) + turnTotalIn;
+        totals.totalOut = (Number(totals.totalOut) || 0) + outputTokens;
+    }
+    pollState.antigravitySessionTotals[convId] = totals;
+    pollStateDirty = true;
+
+    const payload = {
         agent: 'antigravity-app',
         source: 'antigravity-app',
         product: 'antigravity-app',
         session_id: convId,
         conversation_id: convId,
-        cwd: __dirname,
+        cwd: opts.cwd || __dirname,
         model: { id: model, display_name: model },
         agent_state: agentState,
         context_window: {
-            total_input_tokens: totalInput,
-            total_output_tokens: outputTokens,
+            total_input_tokens: totals.totalIn,
+            total_output_tokens: totals.totalOut,
             context_window_size: contextSize,
-            used_percentage: Math.min(100, ((totalInput + outputTokens) / contextSize) * 100),
+            used_percentage: Math.min(100, ((turnTotalIn + outputTokens) / contextSize) * 100),
             current_usage: {
                 input_tokens: inputTokens,
                 output_tokens: outputTokens,
                 cache_read_input_tokens: cacheRead
             }
         }
-    });
+    };
+    if (opts.title) {
+        payload.conversation_title = opts.title;
+        payload.title = opts.title;
+    }
+    if (opts.eventTime) {
+        payload._eventTime = opts.eventTime;
+    }
+
+    processPayload(payload);
 }
 
 function pollAntigravityApp() {
-    if (!fs.existsSync(ANTIGRAVITY_BRAIN_DIR)) return;
+    const brainDirs = getAntigravityBrainDirs();
+    if (brainDirs.length === 0) return;
 
     pollState.antigravityFileOffsets = pollState.antigravityFileOffsets || {};
     pollState.antigravityFileMtimes = pollState.antigravityFileMtimes || {};
+    pollState.antigravitySessionTotals = pollState.antigravitySessionTotals || {};
 
     const RECENT_MS = 5 * 60 * 1000;
     const now = Date.now();
 
-    let convIds;
-    try {
-        convIds = fs.readdirSync(ANTIGRAVITY_BRAIN_DIR);
-    } catch {
-        return;
-    }
-
-    for (const convId of convIds) {
-        const transcriptPath = path.join(ANTIGRAVITY_BRAIN_DIR, convId, '.system_generated', 'logs', 'transcript.jsonl');
-        let stats;
+    for (const brainDir of brainDirs) {
+        const siblingDbPath = path.join(path.dirname(brainDir), 'conversation_summaries.db');
+        let convIds;
         try {
-            stats = fs.statSync(transcriptPath);
-            if (!stats.isFile()) continue;
+            convIds = fs.readdirSync(brainDir);
         } catch {
             continue;
         }
 
-        const lastMtime = pollState.antigravityFileMtimes[transcriptPath] || 0;
-        if (lastMtime > 0 && stats.mtimeMs <= lastMtime) continue;
-
-        try {
-            const lines = fs.readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
-            let lastRead = pollState.antigravityFileOffsets[transcriptPath] || 0;
-            if (lastRead > lines.length) lastRead = 0;
-
-            if (lastRead === 0) {
-                pollState.antigravityFileOffsets[transcriptPath] = lines.length;
-                if ((now - stats.mtimeMs) < RECENT_MS) {
-                    for (let i = lines.length - 1; i >= 0; i--) {
-                        try {
-                            const entry = JSON.parse(lines[i]);
-                            if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
-                                emitAntigravityAppEntry(entry, convId);
-                                break;
-                            }
-                        } catch {}
-                    }
-                }
-            } else {
-                let lastProcessed = lastRead;
-                for (let i = lastRead; i < lines.length; i++) {
-                    let entry;
-                    try {
-                        entry = JSON.parse(lines[i]);
-                    } catch {
-                        if (i === lines.length - 1) break;
-                        lastProcessed = i + 1;
-                        continue;
-                    }
-                    if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
-                        emitAntigravityAppEntry(entry, convId);
-                    }
-                    lastProcessed = i + 1;
-                }
-                pollState.antigravityFileOffsets[transcriptPath] = lastProcessed;
+        for (const convId of convIds) {
+            const transcriptPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+            let stats;
+            try {
+                stats = fs.statSync(transcriptPath);
+                if (!stats.isFile()) continue;
+            } catch {
+                continue;
             }
 
-            pollState.antigravityFileMtimes[transcriptPath] = stats.mtimeMs;
-            pollStateDirty = true;
-        } catch {}
+            const lastMtime = pollState.antigravityFileMtimes[transcriptPath] || 0;
+            if (lastMtime > 0 && stats.mtimeMs <= lastMtime) continue;
+
+            try {
+                const lines = fs.readFileSync(transcriptPath, 'utf8').split('\n').filter(Boolean);
+                let lastRead = pollState.antigravityFileOffsets[transcriptPath] || 0;
+                if (lastRead > lines.length) {
+                    lastRead = 0;
+                    pollState.antigravitySessionTotals[convId] = { totalIn: 0, totalOut: 0 };
+                }
+
+                const meta = getAntigravityMetadata(convId, siblingDbPath);
+
+                if (lastRead === 0) {
+                    let sumIn = 0;
+                    let sumOut = 0;
+                    let latestEntry = null;
+                    let lastProcessed = 0;
+
+                    for (let i = 0; i < lines.length; i++) {
+                        let entry;
+                        try {
+                            entry = JSON.parse(lines[i]);
+                        } catch {
+                            if (i === lines.length - 1) break;
+                            lastProcessed = i + 1;
+                            continue;
+                        }
+                        if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
+                            const inp = Number(entry.input_tokens) || 0;
+                            const out = Number(entry.output_tokens) || 0;
+                            const cache = Number(entry.cache_read_tokens) || 0;
+                            if (inp !== 0 || out !== 0 || cache !== 0) {
+                                sumIn += inp + cache;
+                                sumOut += out;
+                                latestEntry = entry;
+                            }
+                        }
+                        lastProcessed = i + 1;
+                    }
+
+                    pollState.antigravitySessionTotals[convId] = { totalIn: sumIn, totalOut: sumOut };
+                    pollState.antigravityFileOffsets[transcriptPath] = lastProcessed;
+
+                    if (latestEntry && (now - stats.mtimeMs) < RECENT_MS) {
+                        emitAntigravityAppEntry(latestEntry, convId, {
+                            useExistingTotals: true,
+                            sumIn,
+                            sumOut,
+                            eventTime: new Date(stats.mtimeMs).toISOString(),
+                            cwd: meta.cwd,
+                            title: meta.title
+                        });
+                    }
+                } else {
+                    // Seed cumulative totals if upgrading from an older pollState without them
+                    if (!pollState.antigravitySessionTotals[convId]) {
+                        let seedIn = 0;
+                        let seedOut = 0;
+                        for (let i = 0; i < lastRead; i++) {
+                            try {
+                                const entry = JSON.parse(lines[i]);
+                                if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
+                                    const inp = Number(entry.input_tokens) || 0;
+                                    const out = Number(entry.output_tokens) || 0;
+                                    const cache = Number(entry.cache_read_tokens) || 0;
+                                    if (inp !== 0 || out !== 0 || cache !== 0) {
+                                        seedIn += inp + cache;
+                                        seedOut += out;
+                                    }
+                                }
+                            } catch {}
+                        }
+                        pollState.antigravitySessionTotals[convId] = { totalIn: seedIn, totalOut: seedOut };
+                    }
+
+                    let lastProcessed = lastRead;
+                    for (let i = lastRead; i < lines.length; i++) {
+                        let entry;
+                        try {
+                            entry = JSON.parse(lines[i]);
+                        } catch {
+                            if (i === lines.length - 1) break;
+                            lastProcessed = i + 1;
+                            continue;
+                        }
+                        if (entry && entry.source === 'MODEL' && entry.status === 'DONE') {
+                            emitAntigravityAppEntry(entry, convId, {
+                                cwd: meta.cwd,
+                                title: meta.title
+                            });
+                        }
+                        lastProcessed = i + 1;
+                    }
+                    pollState.antigravityFileOffsets[transcriptPath] = lastProcessed;
+                }
+
+                pollState.antigravityFileMtimes[transcriptPath] = stats.mtimeMs;
+                pollStateDirty = true;
+            } catch {}
+        }
     }
 }
 
 function pollAntigravity() {
-    // 1. Antigravity App transcripts (~/.gemini/antigravity/brain/*/transcript.jsonl)
+    // 1. Antigravity App transcripts (~/.gemini/antigravity/brain & Orca agy-sessions/*/brain)
     pollAntigravityApp();
 
     // 2. Antigravity CLI status file
@@ -1245,5 +1447,5 @@ server.listen(PORT, () => {
     console.log(`[Dashboard Server] Running at http://localhost:${PORT}`);
     console.log(`[Dashboard Server] ${history.length} in-memory events loaded.`);
     pollAgentDatabases();
-    setInterval(pollAgentDatabases, 5000);
+    setInterval(pollAgentDatabases, 2000);
 });

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import urllib.request
 
@@ -16,6 +17,19 @@ OPENCODE_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 GROK_LOG = os.path.expanduser("~/.grok/logs/unified.jsonl")
 ANTIGRAVITY_BRAIN_DIR = os.path.expanduser("~/.gemini/antigravity/brain")
 ANTIGRAVITY_DB = os.path.expanduser("~/.gemini/antigravity/conversation_summaries.db")
+
+
+def _default_orca_agy_sessions_dir():
+    mac_dir = os.path.expanduser("~/Library/Application Support/orca/agy-sessions")
+    if sys.platform == "darwin" or os.path.isdir(mac_dir):
+        return mac_dir
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return os.path.join(xdg, "orca", "agy-sessions")
+    return os.path.expanduser("~/.config/orca/agy-sessions")
+
+
+ORCA_AGY_SESSIONS_DIR = _default_orca_agy_sessions_dir()
 
 
 def load_state():
@@ -558,21 +572,62 @@ def process_grok_event(parsed, session_tokens, is_initial=False):
     })
 
 
-def get_antigravity_metadata(conv_id):
+def get_antigravity_brain_dirs():
+    dirs = []
+    seen = set()
+
+    def _add_dir(dir_path):
+        if not dir_path:
+            return
+        resolved = os.path.realpath(dir_path)
+        if resolved in seen:
+            return
+        if os.path.isdir(resolved):
+            seen.add(resolved)
+            dirs.append(dir_path)
+
+    _add_dir(ANTIGRAVITY_BRAIN_DIR)
+
+    if ORCA_AGY_SESSIONS_DIR and os.path.isdir(ORCA_AGY_SESSIONS_DIR):
+        try:
+            for entry in sorted(os.listdir(ORCA_AGY_SESSIONS_DIR)):
+                _add_dir(os.path.join(ORCA_AGY_SESSIONS_DIR, entry, "brain"))
+        except Exception:
+            pass
+
+    return dirs
+
+
+def get_antigravity_metadata(conv_id, db_path=None):
     title = None
     cwd = None
-    if os.path.exists(ANTIGRAVITY_DB):
+    candidates = []
+    seen = set()
+    for candidate in (db_path, ANTIGRAVITY_DB):
+        if not candidate:
+            continue
+        resolved = os.path.realpath(candidate)
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        candidates.append(candidate)
+
+    for candidate in candidates:
+        if title and cwd:
+            break
+        if not os.path.exists(candidate):
+            continue
         try:
-            conn = sqlite3.connect(f"file:{ANTIGRAVITY_DB}?mode=ro", uri=True, timeout=3.0)
+            conn = sqlite3.connect(f"file:{candidate}?mode=ro", uri=True, timeout=3.0)
             try:
                 row = conn.execute(
                     "SELECT title, workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
                     (conv_id,),
                 ).fetchone()
                 if row:
-                    if row[0] and str(row[0]).strip():
+                    if not title and row[0] and str(row[0]).strip():
                         title = str(row[0]).strip()
-                    if row[1]:
+                    if not cwd and row[1]:
                         try:
                             uris = json.loads(row[1])
                             if uris and isinstance(uris, list) and uris[0]:
@@ -645,7 +700,7 @@ def extract_fallback_title(lines):
     return "Antigravity Session"
 
 
-def process_antigravity_entry(entry, conv_id, title, cwd):
+def process_antigravity_entry(entry, conv_id, title, cwd, totals=None):
     if not isinstance(entry, dict):
         return True
     if entry.get("source") != "MODEL" or entry.get("status") != "DONE":
@@ -679,9 +734,16 @@ def process_antigravity_entry(entry, conv_id, title, cwd):
     if entry.get("tool_calls"):
         agent_state = "tool_use"
 
-    total_input = input_tokens + cache_read
+    turn_total_input = input_tokens + cache_read
     context_limit = 1048576
-    context_size = max(context_limit, total_input + output_tokens)
+    context_size = max(context_limit, turn_total_input + output_tokens)
+
+    if totals is not None:
+        total_input = int(totals.get("total_in") or 0) + turn_total_input
+        total_output = int(totals.get("total_out") or 0) + output_tokens
+    else:
+        total_input = turn_total_input
+        total_output = output_tokens
 
     payload = {
         "agent": "antigravity",
@@ -696,9 +758,9 @@ def process_antigravity_entry(entry, conv_id, title, cwd):
         "agent_state": agent_state,
         "context_window": {
             "total_input_tokens": total_input,
-            "total_output_tokens": output_tokens,
+            "total_output_tokens": total_output,
             "context_window_size": context_size,
-            "used_percentage": min(100.0, ((total_input + output_tokens) / context_size) * 100.0),
+            "used_percentage": min(100.0, ((turn_total_input + output_tokens) / context_size) * 100.0),
             "current_usage": {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
@@ -706,82 +768,109 @@ def process_antigravity_entry(entry, conv_id, title, cwd):
             },
         },
     }
-    return post(payload)
+    sent = post(payload)
+    if sent and totals is not None:
+        totals["total_in"] = total_input
+        totals["total_out"] = total_output
+    return sent
 
 
 def poll_antigravity(state):
-    if not os.path.exists(ANTIGRAVITY_BRAIN_DIR):
+    brain_dirs = get_antigravity_brain_dirs()
+    if not brain_dirs:
         return
 
     offsets = state.setdefault("antigravity_file_offsets", {})
     cached_titles = state.setdefault("antigravity_titles", {})
+    session_totals = state.setdefault("antigravity_session_totals", {})
 
-    try:
-        entries = sorted(os.listdir(ANTIGRAVITY_BRAIN_DIR))
-    except Exception:
-        return
-
-    for conv_id in entries:
-        conv_dir = os.path.join(ANTIGRAVITY_BRAIN_DIR, conv_id)
-        if not os.path.isdir(conv_dir):
-            continue
-
-        transcript_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript.jsonl")
-        if not os.path.isfile(transcript_path):
-            continue
-
+    for brain_dir in brain_dirs:
+        sibling_db = os.path.join(os.path.dirname(brain_dir), "conversation_summaries.db")
         try:
-            with open(transcript_path, "r", encoding="utf-8") as f:
-                lines = [line.strip() for line in f if line.strip()]
+            entries = sorted(os.listdir(brain_dir))
+        except Exception:
+            continue
 
-            last_read = offsets.get(transcript_path, 0)
-            if last_read > len(lines):
-                # File was truncated or rotated mid-session; reset offset to reread
-                last_read = 0
-                offsets[transcript_path] = 0
-
-            if last_read >= len(lines):
+        for conv_id in entries:
+            conv_dir = os.path.join(brain_dir, conv_id)
+            if not os.path.isdir(conv_dir):
                 continue
 
-            db_title, cwd = get_antigravity_metadata(conv_id)
-            title = db_title or cached_titles.get(conv_id)
+            transcript_path = os.path.join(conv_dir, ".system_generated", "logs", "transcript.jsonl")
+            if not os.path.isfile(transcript_path):
+                continue
 
-            if not title:
-                parsed_for_title = []
-                for line_str in lines:
-                    try:
-                        parsed_for_title.append(json.loads(line_str))
-                    except Exception:
-                        parsed_for_title.append(None)
-                title = extract_fallback_title(parsed_for_title)
+            try:
+                with open(transcript_path, "r", encoding="utf-8") as f:
+                    lines = [line.strip() for line in f if line.strip()]
 
-            if title and title != "Antigravity Session":
-                cached_titles[conv_id] = title
+                last_read = offsets.get(transcript_path, 0)
+                if last_read > len(lines):
+                    # File was truncated or rotated mid-session; reset offset and totals to reread
+                    last_read = 0
+                    offsets[transcript_path] = 0
+                    session_totals[conv_id] = {"total_in": 0, "total_out": 0}
 
-            last_processed = last_read
-            for i in range(last_read, len(lines)):
-                try:
-                    entry = json.loads(lines[i])
-                except Exception:
-                    # If the trailing line is partially written / flushed mid-write,
-                    # stop without advancing offset past it so the next cycle can parse it.
-                    if i == len(lines) - 1:
-                        break
-                    # Skip corrupt line in the middle of file
-                    last_processed = i + 1
+                if last_read >= len(lines):
                     continue
 
-                if isinstance(entry, dict) and entry.get("source") == "MODEL" and entry.get("status") == "DONE":
-                    sent = process_antigravity_entry(entry, conv_id, title, cwd)
-                    if not sent:
-                        # Server unreachable; record current progress and exit poller cycle early
-                        offsets[transcript_path] = last_processed
-                        return
-                last_processed = i + 1
+                if last_read > 0 and conv_id not in session_totals:
+                    seed_in = 0
+                    seed_out = 0
+                    for line_str in lines[:last_read]:
+                        try:
+                            prev = json.loads(line_str)
+                            if isinstance(prev, dict) and prev.get("source") == "MODEL" and prev.get("status") == "DONE":
+                                inp = int(prev.get("input_tokens") or 0)
+                                cache = int(prev.get("cache_read_tokens") or 0)
+                                out = int(prev.get("output_tokens") or 0)
+                                seed_in += inp + cache
+                                seed_out += out
+                        except Exception:
+                            pass
+                    session_totals[conv_id] = {"total_in": seed_in, "total_out": seed_out}
 
-            offsets[transcript_path] = last_processed
-        except Exception:
-            pass
+                totals = session_totals.setdefault(conv_id, {"total_in": 0, "total_out": 0})
+
+                db_title, cwd = get_antigravity_metadata(conv_id, db_path=sibling_db)
+                title = db_title or cached_titles.get(conv_id)
+
+                if not title:
+                    parsed_for_title = []
+                    for line_str in lines:
+                        try:
+                            parsed_for_title.append(json.loads(line_str))
+                        except Exception:
+                            parsed_for_title.append(None)
+                    title = extract_fallback_title(parsed_for_title)
+
+                if title and title != "Antigravity Session":
+                    cached_titles[conv_id] = title
+
+                last_processed = last_read
+                for i in range(last_read, len(lines)):
+                    try:
+                        entry = json.loads(lines[i])
+                    except Exception:
+                        # If the trailing line is partially written / flushed mid-write,
+                        # stop without advancing offset past it so the next cycle can parse it.
+                        if i == len(lines) - 1:
+                            break
+                        # Skip corrupt line in the middle of file
+                        last_processed = i + 1
+                        continue
+
+                    if isinstance(entry, dict) and entry.get("source") == "MODEL" and entry.get("status") == "DONE":
+                        sent = process_antigravity_entry(entry, conv_id, title, cwd, totals=totals)
+                        if not sent:
+                            # Server unreachable; record current progress and exit poller cycle early
+                            offsets[transcript_path] = last_processed
+                            return
+                    last_processed = i + 1
+
+                offsets[transcript_path] = last_processed
+            except Exception:
+                pass
 
 
 def run_all(state):

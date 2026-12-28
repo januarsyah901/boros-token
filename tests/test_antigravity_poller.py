@@ -22,9 +22,10 @@ class TestAntigravityPoller(unittest.TestCase):
         os.makedirs(self.brain_dir, exist_ok=True)
         self.db_path = os.path.join(self.test_dir, "conversation_summaries.db")
 
-        # Point poller constants to temp test dirs
+        # Point poller constants to temp test dirs and isolate from real Orca sessions
         poller.ANTIGRAVITY_BRAIN_DIR = self.brain_dir
         poller.ANTIGRAVITY_DB = self.db_path
+        poller.ORCA_AGY_SESSIONS_DIR = ""
 
     def tearDown(self):
         shutil.rmtree(self.test_dir, ignore_errors=True)
@@ -177,6 +178,16 @@ class TestAntigravityPoller(unittest.TestCase):
         # Exactly 1 new entry dispatched (total 3)
         self.assertEqual(len(dispatched), 3)
         self.assertEqual(state["antigravity_file_offsets"][transcript_file], 5)
+        # Verify cumulative session totals are monotonically non-decreasing while current_usage stays per-turn
+        self.assertEqual(dispatched[0]["context_window"]["total_input_tokens"], 100)
+        self.assertEqual(dispatched[0]["context_window"]["total_output_tokens"], 50)
+        self.assertEqual(dispatched[1]["context_window"]["total_input_tokens"], 220)
+        self.assertEqual(dispatched[1]["context_window"]["total_output_tokens"], 80)
+        self.assertEqual(dispatched[1]["context_window"]["current_usage"]["input_tokens"], 20)
+        self.assertEqual(dispatched[1]["context_window"]["current_usage"]["output_tokens"], 30)
+        self.assertEqual(dispatched[2]["context_window"]["total_input_tokens"], 355)
+        self.assertEqual(dispatched[2]["context_window"]["total_output_tokens"], 120)
+        self.assertEqual(state["antigravity_session_totals"]["conv-test"], {"total_in": 355, "total_out": 120})
 
     def test_extract_fallback_title_truncated_original_task(self):
         # Truncated content with <original_task> but no closing tag
@@ -327,6 +338,118 @@ class TestAntigravityPoller(unittest.TestCase):
             poller.poll_antigravity(state)
 
         self.assertEqual(state["antigravity_file_offsets"][transcript_file], 0)
+
+    def test_orca_agy_sessions_discovery_and_sibling_db_lookup(self):
+        orca_root = os.path.join(self.test_dir, "orca_agy_sessions")
+        session_dir = os.path.join(orca_root, "sess-123")
+        orca_brain = os.path.join(session_dir, "brain")
+        conv_dir = os.path.join(orca_brain, "orca-conv-1", ".system_generated", "logs")
+        os.makedirs(conv_dir, exist_ok=True)
+        # Also create a session dir without a brain subdir (should be ignored)
+        os.makedirs(os.path.join(orca_root, "sess-empty"), exist_ok=True)
+
+        # Create sibling conversation_summaries.db next to Orca brain dir
+        sibling_db = os.path.join(session_dir, "conversation_summaries.db")
+        conn = sqlite3.connect(sibling_db)
+        conn.execute(
+            """CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT "",
+                workspace_uris text NOT NULL DEFAULT ""
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            (
+                "orca-conv-1",
+                "Orca Worker Chat",
+                json.dumps(["file:///Users/mrfrog/Developer/projects/boros-token"]),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        transcript_file = os.path.join(conv_dir, "transcript.jsonl")
+        with open(transcript_file, "w", encoding="utf-8") as f:
+            f.write(
+                json.dumps({
+                    "source": "MODEL",
+                    "status": "DONE",
+                    "model": "gemini-helium-high",
+                    "input_tokens": 1000,
+                    "cache_read_tokens": 500,
+                    "output_tokens": 200,
+                }) + "\n"
+            )
+            f.write(
+                json.dumps({
+                    "source": "MODEL",
+                    "status": "DONE",
+                    "model": "gemini-helium-high",
+                    "input_tokens": 400,
+                    "cache_read_tokens": 1500,
+                    "output_tokens": 100,
+                }) + "\n"
+            )
+
+        poller.ORCA_AGY_SESSIONS_DIR = orca_root
+
+        # Verify brain dir discovery includes both primary and Orca brain dirs
+        dirs = poller.get_antigravity_brain_dirs()
+        self.assertIn(self.brain_dir, dirs)
+        self.assertIn(orca_brain, dirs)
+        self.assertEqual(len(dirs), 2)
+
+        # Verify sibling DB lookup takes precedence over fallback ANTIGRAVITY_DB
+        title, cwd = poller.get_antigravity_metadata("orca-conv-1", db_path=sibling_db)
+        self.assertEqual(title, "Orca Worker Chat")
+        self.assertEqual(cwd, "/Users/mrfrog/Developer/projects/boros-token")
+
+        # Verify poll_antigravity discovers Orca session, attaches sibling metadata, and accumulates totals
+        state = {}
+        dispatched = []
+        with patch.object(poller, "post", side_effect=lambda p: dispatched.append(p) or True):
+            poller.poll_antigravity(state)
+
+        self.assertEqual(len(dispatched), 2)
+        self.assertEqual(dispatched[0]["session_id"], "orca-conv-1")
+        self.assertEqual(dispatched[0]["conversation_title"], "Orca Worker Chat")
+        self.assertEqual(dispatched[0]["cwd"], "/Users/mrfrog/Developer/projects/boros-token")
+        self.assertEqual(dispatched[0]["context_window"]["total_input_tokens"], 1500)
+        self.assertEqual(dispatched[0]["context_window"]["total_output_tokens"], 200)
+
+        # Turn 2 output_tokens (100) < Turn 1 (200), yet total_output_tokens MUST monotonically increase (300)
+        self.assertEqual(dispatched[1]["context_window"]["total_input_tokens"], 3400)
+        self.assertEqual(dispatched[1]["context_window"]["total_output_tokens"], 300)
+        self.assertEqual(dispatched[1]["context_window"]["current_usage"]["input_tokens"], 400)
+        self.assertEqual(dispatched[1]["context_window"]["current_usage"]["cache_read_input_tokens"], 1500)
+        self.assertEqual(dispatched[1]["context_window"]["current_usage"]["output_tokens"], 100)
+        self.assertAlmostEqual(
+            dispatched[1]["context_window"]["used_percentage"],
+            ((400 + 1500 + 100) / 1048576) * 100.0,
+            places=6,
+        )
+
+    def test_sibling_db_fallback_to_antigravity_db(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            """CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY,
+                title text NOT NULL DEFAULT "",
+                workspace_uris text NOT NULL DEFAULT ""
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            ("fallback-conv", "Fallback Title", json.dumps(["file:///tmp/fallback"])),
+        )
+        conn.commit()
+        conn.close()
+
+        missing_sibling = os.path.join(self.test_dir, "missing_session", "conversation_summaries.db")
+        title, cwd = poller.get_antigravity_metadata("fallback-conv", db_path=missing_sibling)
+        self.assertEqual(title, "Fallback Title")
+        self.assertEqual(cwd, "/tmp/fallback")
 
 
 if __name__ == "__main__":
