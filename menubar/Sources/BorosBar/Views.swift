@@ -1,5 +1,57 @@
 import SwiftUI
 
+// MARK: Directional arrow conveyor view
+
+struct DirectionalArrowView: View {
+    let glyph: String
+    let color: Color
+    let direction: ArrowFlowMotion.Direction
+    let motion: ArrowFlowMotion
+
+    private static let travel: CGFloat = 13
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !motion.isAnimating)) { tl in
+            let p = motion.phase(at: tl.date.timeIntervalSinceReferenceDate)
+            let yPrimary = CGFloat(p * direction.rawValue) * Self.travel
+            let yWrapped = CGFloat((p - 1.0) * direction.rawValue) * Self.travel
+            ZStack {
+                glyphView(y: yPrimary)
+                glyphView(y: yWrapped)
+            }
+            .frame(width: Theme.arrowWidth, height: Theme.arrowSlotHeight)
+            .mask(edgeFadeMask)
+            .clipped()
+        }
+        .frame(width: Theme.arrowWidth, height: Theme.arrowSlotHeight)
+    }
+
+    @ViewBuilder
+    private func glyphView(y: CGFloat) -> some View {
+        let op = ArrowFlowMotion.glyphOpacity(offset: Double(y), travel: Double(Self.travel))
+        if op > 0.001 {
+            Text(glyph)
+                .foregroundStyle(color)
+                .fixedSize()
+                .opacity(op)
+                .offset(y: y)
+        }
+    }
+
+    private var edgeFadeMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0.0),
+                .init(color: .white, location: 0.16),
+                .init(color: .white, location: 0.84),
+                .init(color: .clear, location: 1.0),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+}
+
 // MARK: Status item content
 
 struct MeterView: View {
@@ -9,9 +61,19 @@ struct MeterView: View {
         HStack(spacing: 5) {
             if model.online {
                 HStack(spacing: 3) {
-                    Text("↑").foregroundStyle(Theme.input)
+                    DirectionalArrowView(
+                        glyph: "↑",
+                        color: Theme.input,
+                        direction: .up,
+                        motion: model.inputMotion
+                    )
                     num(model.displayIn)
-                    Text("↓").foregroundStyle(Theme.output)
+                    DirectionalArrowView(
+                        glyph: "↓",
+                        color: Theme.output,
+                        direction: .down,
+                        motion: model.outputMotion
+                    )
                     num(model.displayOut)
                 }
             } else {
@@ -93,6 +155,24 @@ struct HeaderView: View {
     static let height: CGFloat = 206
     let model: BorosModel
     private var provider: Provider { Provider(raw: model.agentRaw) }
+    private var isActiveState: Bool { model.agentState == "working" || model.agentState == "tool_use" }
+    private var stateBadgeText: String {
+        model.agentState == "tool_use" ? "TOOL USE" : model.agentState.uppercased()
+    }
+    private var emptyTitle: String {
+        guard model.online else { return "Server offline (:4000)" }
+        if model.selectedProvider == .auto {
+            return "No active agent session yet"
+        }
+        return "No active \(model.selectedProviderLabel) session yet"
+    }
+    private var emptySubtitle: String {
+        guard model.online else { return "Use the menu below to turn it on" }
+        if model.selectedProvider == .auto {
+            return "Waiting for the first token event"
+        }
+        return "Waiting for a \(model.selectedProviderLabel) token event"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -101,9 +181,9 @@ struct HeaderView: View {
                     Text(model.agentLabel).font(.system(size: 13, weight: .semibold))
                     Text(model.modelName).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text(model.agentState.uppercased())
+                    Text(stateBadgeText)
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(model.agentState == "working" ? provider.input : .secondary)
+                        .foregroundStyle(isActiveState ? provider.input : .secondary)
                 }
                 HStack {
                     big("arrow.up", model.hIn, provider.input)
@@ -124,9 +204,9 @@ struct HeaderView: View {
                 VStack(spacing: 6) {
                     Image(systemName: model.online ? "moon.zzz" : "bolt.slash")
                         .font(.system(size: 22)).foregroundStyle(.secondary)
-                    Text(model.online ? "No active agent session yet" : "Server offline (:4000)")
+                    Text(emptyTitle)
                         .font(.system(size: 12, weight: .medium))
-                    Text(model.online ? "Waiting for the first token event" : "Use the menu below to turn it on")
+                    Text(emptySubtitle)
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

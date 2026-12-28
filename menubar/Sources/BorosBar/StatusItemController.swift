@@ -11,6 +11,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let model: BorosModel
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
+    private let providerMenu = NSMenu()
     private var rateItems: [NSMenuItem] = []
     private var todayItem: NSMenuItem!
     private var serverOn: NSMenuItem!
@@ -70,6 +71,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(serverOff)
         menu.addItem(action("Restart Server", #selector(serverRestart)))
 
+        let providerRoot = NSMenuItem(title: "Provider", action: nil, keyEquivalent: "")
+        providerRoot.submenu = providerMenu
+        menu.addItem(providerRoot)
+        rebuildProviderMenu()
+
         let rateRoot = NSMenuItem(title: "Update Rate", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         for (title, secs) in rates {
@@ -85,9 +91,44 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(action("Quit BorosBar", #selector(quit), key: "q"))
     }
 
+    private func providerItem(for filter: ProviderFilter) -> NSMenuItem {
+        let it = action(filter.label, #selector(selectProvider(_:)))
+        it.representedObject = filter.rawValue
+        it.state = filter == model.selectedProvider ? .on : .off
+        if filter != .auto {
+            let count = model.providerSessionCounts[filter] ?? 0
+            it.toolTip = count > 0
+                ? "\(count) recorded session\(count == 1 ? "" : "s")"
+                : "No recorded sessions yet"
+        }
+        return it
+    }
+
+    private func rebuildProviderMenu() {
+        providerMenu.removeAllItems()
+        providerMenu.addItem(providerItem(for: .auto))
+        providerMenu.addItem(.separator())
+
+        var filters: [ProviderFilter] = Provider.selectable.map { .provider($0) }
+        for raw in model.unknownProviders {
+            let custom = ProviderFilter.custom(raw)
+            if !filters.contains(custom) {
+                filters.append(custom)
+            }
+        }
+        // Keep a persisted unknown provider visible even if it has no current session.
+        if case .custom = model.selectedProvider, !filters.contains(model.selectedProvider) {
+            filters.append(model.selectedProvider)
+        }
+        for filter in filters {
+            providerMenu.addItem(providerItem(for: filter))
+        }
+    }
+
     // MARK: NSMenuDelegate — expensive work only while open
 
     func menuWillOpen(_ menu: NSMenu) {
+        rebuildProviderMenu()
         for it in rateItems { it.state = (it.representedObject as? TimeInterval) == model.interval ? .on : .off }
         serverOn.isHidden = model.online
         serverOff.isHidden = !model.online
@@ -101,6 +142,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
+    @objc private func selectProvider(_ s: NSMenuItem) {
+        if let raw = s.representedObject as? String {
+            model.setSelectedProvider(ProviderFilter(rawValue: raw))
+        }
+    }
     @objc private func setRate(_ s: NSMenuItem) {
         if let v = s.representedObject as? TimeInterval { model.setInterval(v) }
     }

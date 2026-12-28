@@ -6,6 +6,13 @@ enum Theme {
     static let input  = Color(red: 1.00, green: 0.60, blue: 0.10)
     static let output = Color(red: 0.95, green: 0.27, blue: 0.30)
     static let menuWidth: CGFloat = 288
+    /// Fixed slot for directional arrow glyphs so ↑ and ↓ never shift horizontally.
+    static let arrowWidth: CGFloat = {
+        let f = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        func w(_ s: String) -> CGFloat { ceil((s as NSString).size(withAttributes: [.font: f]).width) }
+        return max(w("↑"), w("↓"))
+    }()
+    static let arrowSlotHeight: CGFloat = 16
     /// Fixed width sized to the widest possible content ("↑ 999k ↓ 999k") + 6 pt padding per side,
     /// so it sits like other menu bar items and never jitters when digits change.
     static let statusWidth: CGFloat = {
@@ -13,7 +20,7 @@ enum Theme {
             let f = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             return ceil((s as NSString).size(withAttributes: [.font: f]).width)
         }
-        return w("↑") + w("999k") + w("↓") + w("999k") + 3 * 3 + 12
+        return arrowWidth + w("999k") + arrowWidth + w("999k") + 3 * 3 + 12
     }()
 }
 
@@ -21,14 +28,27 @@ enum Theme {
 enum Provider: String {
     case claude, codex, grok, antigravity, opencode, other
 
+    static let selectable: [Provider] = [.antigravity, .claude, .codex, .opencode, .grok]
+
     init(raw: String) {
         switch raw.lowercased() {
         case "claude", "claudecode": self = .claude
         case "codex", "codex-desktop": self = .codex
         case "grok": self = .grok
-        case "terminal", "agy", "antigravity", "antigravity-app", "code": self = .antigravity
+        case "terminal", "agy", "antigravity", "antigravity-app", "code", "sdk": self = .antigravity
         case "opencode": self = .opencode
         default: self = .other
+        }
+    }
+
+    var menuLabel: String {
+        switch self {
+        case .antigravity: return "Antigravity"
+        case .claude:      return "Claude Code"
+        case .codex:       return "Codex"
+        case .opencode:    return "OpenCode"
+        case .grok:        return "Grok"
+        case .other:       return "Other"
         }
     }
 
@@ -71,7 +91,7 @@ enum AgentNames {
     static let labels: [String: String] = [
         "terminal": "Antigravity CLI", "agy": "Agy CLI", "antigravity": "Antigravity",
         "antigravity-app": "Antigravity App",
-        "code": "Antigravity IDE", "codex": "Codex", "codex-desktop": "Codex Desktop", "opencode": "OpenCode",
+        "code": "Antigravity IDE", "sdk": "Antigravity SDK", "codex": "Codex", "codex-desktop": "Codex Desktop", "opencode": "OpenCode",
         "claudecode": "Claude Code", "claude": "Claude Code", "grok": "Grok",
     ]
     static func label(_ raw: String) -> String {
