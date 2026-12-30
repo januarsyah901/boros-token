@@ -395,37 +395,53 @@ def poll_claude(state):
         return
 
     offsets = state.setdefault("claude_file_offsets", {})
+    signatures = state.setdefault("claude_file_sigs", {})
 
     for root, dirs, files in os.walk(claude_dir):
         for file in files:
             if file.endswith(".jsonl"):
                 file_path = os.path.join(root, file)
                 try:
+                    st = os.stat(file_path)
+                    sig = [st.st_mtime_ns, st.st_size]
+                    if signatures.get(file_path) == sig:
+                        continue
+
                     with open(file_path, "r", encoding="utf-8") as f:
                         lines = [line.strip() for line in f if line.strip()]
-                    
-                    last_read = offsets.get(file_path, 0)
+
+                    last_read = int(offsets.get(file_path, 0))
+                    if last_read > len(lines):
+                        last_read = 0
+
                     if last_read == 0:
-                        offsets[file_path] = len(lines)
-                        # Process latest assistant response to establish state
                         for line in reversed(lines):
                             try:
                                 parsed = json.loads(line)
                                 if parsed.get("type") == "assistant" and parsed.get("message", {}).get("usage"):
-                                    process_claude_line(parsed)
+                                    if not process_claude_line(parsed):
+                                        return
                                     break
                             except Exception:
                                 pass
+                        offsets[file_path] = len(lines)
+                        signatures[file_path] = sig
                         continue
 
+                    last_processed = last_read
                     for i in range(last_read, len(lines)):
                         try:
                             parsed = json.loads(lines[i])
                             if parsed.get("type") == "assistant" and parsed.get("message", {}).get("usage"):
-                                process_claude_line(parsed)
+                                if not process_claude_line(parsed):
+                                    offsets[file_path] = last_processed
+                                    return
                         except Exception:
-                            pass
-                    offsets[file_path] = len(lines)
+                            if i == len(lines) - 1:
+                                break
+                        last_processed = i + 1
+                    offsets[file_path] = last_processed
+                    signatures[file_path] = sig
                 except Exception:
                     pass
 
@@ -444,7 +460,7 @@ def process_claude_line(parsed):
     if message.get("stop_reason") == "tool_use":
         agent_state = "tool_use"
 
-    post({
+    return post({
         "agent": "claudecode",
         "source": "claudecode",
         "product": "claudecode",
@@ -497,29 +513,45 @@ def poll_grok(state):
     last_read = int(state.get("grok_last_line") or 0)
 
     try:
+        st = os.stat(GROK_LOG)
+        sig = [st.st_mtime_ns, st.st_size]
+        if state.get("grok_log_sig") == sig:
+            return
+
         with open(GROK_LOG, "r", encoding="utf-8") as f:
             lines = [line.strip() for line in f if line.strip()]
 
+        if last_read > len(lines):
+            last_read = 0
+
         if last_read == 0:
-            state["grok_last_line"] = len(lines)
             for line in reversed(lines):
                 try:
                     parsed = json.loads(line)
                     if parsed.get("msg") == "shell.turn.inference_done":
-                        process_grok_event(parsed, session_tokens, is_initial=True)
+                        if not process_grok_event(parsed, session_tokens, is_initial=True):
+                            return
                         break
                 except Exception:
                     pass
+            state["grok_last_line"] = len(lines)
+            state["grok_log_sig"] = sig
             return
 
+        last_processed = last_read
         for i in range(last_read, len(lines)):
             try:
                 parsed = json.loads(lines[i])
                 if parsed.get("msg") == "shell.turn.inference_done":
-                    process_grok_event(parsed, session_tokens, is_initial=False)
+                    if not process_grok_event(parsed, session_tokens, is_initial=False):
+                        state["grok_last_line"] = last_processed
+                        return
             except Exception:
-                pass
-        state["grok_last_line"] = len(lines)
+                if i == len(lines) - 1:
+                    break
+            last_processed = i + 1
+        state["grok_last_line"] = last_processed
+        state["grok_log_sig"] = sig
     except Exception:
         pass
 
@@ -539,17 +571,11 @@ def process_grok_event(parsed, session_tokens, is_initial=False):
     diff_output = completion_tokens if is_initial else max(0, completion_tokens - prev["completion"])
     diff_cache = cached_tokens if is_initial else max(0, cached_tokens - prev["cached"])
 
-    session_tokens[sid] = {
-        "prompt": prompt_tokens,
-        "cached": cached_tokens,
-        "completion": completion_tokens,
-    }
-
     session_info = get_grok_session_info(sid)
     total_tokens = prompt_tokens + completion_tokens
     context_limit = 131072
 
-    post({
+    sent = post({
         "agent": "grok",
         "source": "grok",
         "product": "grok",
@@ -570,6 +596,13 @@ def process_grok_event(parsed, session_tokens, is_initial=False):
             },
         },
     })
+    if sent:
+        session_tokens[sid] = {
+            "prompt": prompt_tokens,
+            "cached": cached_tokens,
+            "completion": completion_tokens,
+        }
+    return sent
 
 
 def get_antigravity_brain_dirs():
@@ -882,7 +915,6 @@ def run_all(state):
 
 
 def main():
-    import sys
     run_once = "--once" in sys.argv
     while True:
         state = load_state()

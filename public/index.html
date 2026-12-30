@@ -566,6 +566,27 @@
             return parts[parts.length - 1] || 'Global';
         }
 
+        // Escape HTML entities to prevent XSS when rendering dynamic telemetry strings
+        function escapeHtml(val) {
+            return String(val ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function sanitizeClassToken(val) {
+            return String(val ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+        }
+
+        function calcEventInputCost(evt, pricing) {
+            const inTokens = Math.max(0, Number(evt.current_input) || 0);
+            const cacheTokens = Math.max(0, Number(evt.current_cache_read) || 0);
+            const cacheRate = pricing.cache_read != null ? pricing.cache_read : pricing.input * 0.25;
+            return (inTokens / 1000000) * pricing.input + (cacheTokens / 1000000) * cacheRate;
+        }
+
         // Format Big Numbers
         function formatInt(num) {
             return (num || 0).toLocaleString();
@@ -753,7 +774,7 @@
             const current = agentFilterSelect.value || 'all';
             agentFilterSelect.innerHTML = '<option value="all">All Agents</option>' + [...agentSet.entries()]
                 .sort((a, b) => a[1].localeCompare(b[1]))
-                .map(([key, label]) => `<option value="${key}">${label}</option>`).join('');
+                .map(([key, label]) => `<option value="${escapeHtml(key)}">${escapeHtml(label)}</option>`).join('');
             agentFilterSelect.value = agentSet.has(current) || current === 'all' ? current : 'all';
 
             // 1. Calculate General Aggregations
@@ -768,7 +789,7 @@
                 totalInVal += evt.current_input;
                 totalOutVal += evt.current_output;
                 const pricing = getPricingForModel(evt.model);
-                const inCost = (evt.current_input / 1000000) * pricing.input;
+                const inCost = calcEventInputCost(evt, pricing);
                 const outCost = (evt.current_output / 1000000) * pricing.output;
                 totalCostVal += (inCost + outCost);
             });
@@ -792,7 +813,7 @@
             agentSummaryGrid.innerHTML = agentRows.length
                 ? agentRows.map(([key, summary]) => `
                     <div class="agent-summary-card">
-                        <div class="agent-summary-label"><span class="pdot" style="--dot:${providerColor(key)}"></span>${summary.label}</div>
+                        <div class="agent-summary-label"><span class="pdot" style="--dot:${providerColor(key)}"></span>${escapeHtml(summary.label)}</div>
                         <div class="agent-summary-value">${formatInt(summary.input + summary.output)}</div>
                         <div class="agent-summary-meta">${formatInt(summary.requests)} requests · ${formatInt(summary.input)} in · ${formatInt(summary.output)} out</div>
                     </div>
@@ -853,13 +874,13 @@
                 <div class="recent-request-row">
                     <div class="recent-request-model">
                         <div class="recent-request-dot" style="--dot:${providerColor(getSourceKey(evt))}"></div>
-                        <span title="${evt.model}">${evt.model}</span>
+                        <span title="${escapeHtml(evt.model)}">${escapeHtml(evt.model)}</span>
                     </div>
                     <div class="recent-request-stats">
                         <span class="stat-up" style="color:${providerTone(getSourceKey(evt)).inp}">${formatInt(evt.current_input)}↑</span>
                         <span class="stat-down" style="color:${providerTone(getSourceKey(evt)).out}">${formatInt(evt.current_output)}↓</span>
                     </div>
-                    <div class="recent-request-time">${formatRelativeTime(evt.timestamp)}</div>
+                    <div class="recent-request-time">${escapeHtml(formatRelativeTime(evt.timestamp))}</div>
                 </div>
             `).join('');
         }
@@ -892,10 +913,10 @@
                     return value;
                 };
             } else {
-                usageChart.data.datasets[0].label = 'Input Cost ($)';
+                usageChart.data.datasets[0].label = 'Input + Cache Cost ($)';
                 usageChart.data.datasets[0].data = chartSlice.map(evt => {
                     const pricing = getPricingForModel(evt.model);
-                    return (evt.current_input / 1000000) * pricing.input;
+                    return calcEventInputCost(evt, pricing);
                 });
 
                 usageChart.data.datasets[1].label = 'Output Cost ($)';
@@ -947,7 +968,7 @@
                 modelSummary[groupKey].inputTokens += evt.current_input;
                 modelSummary[groupKey].outputTokens += evt.current_output;
                 
-                modelSummary[groupKey].inputCost += (evt.current_input / 1000000) * pricing.input;
+                modelSummary[groupKey].inputCost += calcEventInputCost(evt, pricing);
                 modelSummary[groupKey].outputCost += (evt.current_output / 1000000) * pricing.output;
             });
 
@@ -1003,18 +1024,18 @@
                 const modelCell = `
                     <div class="table-model-cell">
                         <svg class="expand-arrow" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
-                        <span>${model.name}</span>
+                        <span>${escapeHtml(model.name)}</span>
                     </div>
                 `;
 
                 if (activeTableMode === 'costs') {
                     tr.innerHTML = `
                         <td>${modelCell}</td>
-                        <td style="color: var(--text-muted);">${model.source}</td>
-                        <td style="color: var(--text-muted); font-weight: 500;">${model.project}</td>
-                        <td style="color: var(--text-muted);">${getProviderForModel(model.name)}</td>
+                        <td style="color: var(--text-muted);">${escapeHtml(model.source)}</td>
+                        <td style="color: var(--text-muted); font-weight: 500;">${escapeHtml(model.project)}</td>
+                        <td style="color: var(--text-muted);">${escapeHtml(getProviderForModel(model.name))}</td>
                         <td>${model.requests}</td>
-                        <td>${formatRelativeTime(model.lastUsed)}</td>
+                        <td>${escapeHtml(formatRelativeTime(model.lastUsed))}</td>
                         <td>${formatCurrency(model.inputCost)}</td>
                         <td>${formatCurrency(model.outputCost)}</td>
                         <td style="font-weight: 700; color: var(--accent-amber);">${formatCurrency(totalCost)}</td>
@@ -1022,11 +1043,11 @@
                 } else {
                     tr.innerHTML = `
                         <td>${modelCell}</td>
-                        <td style="color: var(--text-muted);">${model.source}</td>
-                        <td style="color: var(--text-muted); font-weight: 500;">${model.project}</td>
-                        <td style="color: var(--text-muted);">${getProviderForModel(model.name)}</td>
+                        <td style="color: var(--text-muted);">${escapeHtml(model.source)}</td>
+                        <td style="color: var(--text-muted); font-weight: 500;">${escapeHtml(model.project)}</td>
+                        <td style="color: var(--text-muted);">${escapeHtml(getProviderForModel(model.name))}</td>
                         <td>${model.requests}</td>
-                        <td>${formatRelativeTime(model.lastUsed)}</td>
+                        <td>${escapeHtml(formatRelativeTime(model.lastUsed))}</td>
                         <td>${formatInt(model.inputTokens)}</td>
                         <td>${formatInt(model.outputTokens)}</td>
                         <td style="font-weight: 700; color: var(--accent-terracotta);">${formatInt(totalTokens)}</td>
@@ -1063,14 +1084,14 @@
                 const srcKey = getSourceKey(evt);
                 const prodClass = (srcKey === 'codex' || srcKey === 'codex-desktop' || srcKey === 'antigravity-app') ? 'prod-ide' : 'prod-cli';
                 const prod = { name: source, class: prodClass };
-                const prodBadge = `<span class="badge ${prod.class}"><span class="pdot" style="--dot:${providerColor(getSourceKey(evt))}"></span>${prod.name}</span>`;
+                const prodBadge = `<span class="badge ${prod.class}"><span class="pdot" style="--dot:${providerColor(getSourceKey(evt))}"></span>${escapeHtml(prod.name)}</span>`;
 
                 tr.innerHTML = `
-                    <td>${timeStr}</td>
+                    <td>${escapeHtml(timeStr)}</td>
                     <td>${prodBadge}</td>
-                    <td style="color: var(--text-muted); font-weight: 500;">${projName}</td>
-                    <td style="font-weight: 600;">${evt.model}</td>
-                    <td><span class="badge ${agentState}">${agentState}</span></td>
+                    <td style="color: var(--text-muted); font-weight: 500;">${escapeHtml(projName)}</td>
+                    <td style="font-weight: 600;">${escapeHtml(evt.model)}</td>
+                    <td><span class="badge ${sanitizeClassToken(agentState)}">${escapeHtml(agentState)}</span></td>
                     <td>${formatInt(evt.current_input)}</td>
                     <td>${formatInt(evt.current_output)}</td>
                     <td>${formatInt(evt.current_cache_read)}${cacheBadge}</td>

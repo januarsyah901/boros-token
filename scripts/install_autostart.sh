@@ -6,7 +6,7 @@ BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 LABEL="com.boros-token"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 PLUGIN_DIR="$HOME/Library/Application Support/SwiftBar/Plugins"
-PLUGIN_SRC="$BASE_DIR/agy_swiftbar.5s.py"
+PLUGIN_SRC="$BASE_DIR/scripts/swiftbar/agy_swiftbar.5s.py"
 PLUGIN_DST="$PLUGIN_DIR/agy_swiftbar.5s.py"
 
 echo "[boros] Base: $BASE_DIR"
@@ -29,6 +29,8 @@ echo "[boros] SwiftBar plugin linked: $PLUGIN_DST -> $PLUGIN_SRC"
 NODE_BIN=""
 if command -v node >/dev/null 2>&1; then
     NODE_BIN="$(command -v node)"
+elif [ -x "$HOME/.local/node/bin/node" ]; then
+    NODE_BIN="$HOME/.local/node/bin/node"
 elif [ -x "/opt/homebrew/bin/node" ]; then
     NODE_BIN="/opt/homebrew/bin/node"
 elif [ -x "/usr/local/bin/node" ]; then

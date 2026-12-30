@@ -13,6 +13,7 @@ else
     for candidate in \
         "/opt/homebrew/bin/node" \
         "/usr/local/bin/node" \
+        "$HOME/.local/node/bin/node" \
         "$HOME/.nvm/versions/node"/*/bin/node \
         "$HOME/.asdf/shims/node" \
         "$HOME/.local/bin/node"; do
@@ -31,7 +32,7 @@ fi
 
 # 2. Check if already responding
 if curl -s --max-time 1 http://localhost:4000/api/state >/dev/null 2>&1; then
-    if ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
+    if [ "${BOROS_EXTERNAL_POLLER:-0}" = "1" ] && ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
         nohup python3 "$BASE_DIR/boros-agent-poller.py" >> "$BASE_DIR/poller_stdout.log" 2>> "$BASE_DIR/poller_stderr.log" &
     fi
     open -g "swiftbar://refreshPlugin?name=agy_swiftbar.5s.py" 2>/dev/null || true
@@ -51,8 +52,8 @@ fi
 cd "$BASE_DIR"
 python3 -c "import subprocess, sys; p = subprocess.Popen([sys.argv[1], 'dashboard_server.js'], cwd=sys.argv[2], start_new_session=True, stdin=subprocess.DEVNULL, stdout=open('server_stdout.log', 'a'), stderr=open('server_stderr.log', 'a')); open(sys.argv[3], 'w').write(str(p.pid))" "$NODE_BIN" "$BASE_DIR" "$PID_FILE"
 
-# Start poller daemon if not already running
-if ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
+# Optional external poller daemon (dashboard_server.js already polls all agents natively)
+if [ "${BOROS_EXTERNAL_POLLER:-0}" = "1" ] && ! pgrep -f "boros-agent-poller.py" >/dev/null 2>&1; then
     nohup python3 "$BASE_DIR/boros-agent-poller.py" >> "$BASE_DIR/poller_stdout.log" 2>> "$BASE_DIR/poller_stderr.log" &
 fi
 

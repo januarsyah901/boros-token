@@ -19,8 +19,19 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Project that owns the server scripts. Override with: defaults write dev.local.borosbar projectDir <path>
     private var projectDir: String {
-        UserDefaults.standard.string(forKey: "projectDir")
-            ?? NSHomeDirectory() + "/Downloads/code/project/boros-token"
+        if let configured = UserDefaults.standard.string(forKey: "projectDir"), !configured.isEmpty {
+            return configured
+        }
+        // Auto-detect repo root by walking up from BorosBar.app (e.g. <repo>/menubar/build/BorosBar.app)
+        var dir = Bundle.main.bundleURL.deletingLastPathComponent()
+        for _ in 0..<5 {
+            let candidate = dir.appendingPathComponent("scripts/server_start.sh").path
+            if FileManager.default.fileExists(atPath: candidate) {
+                return dir.path
+            }
+            dir = dir.deletingLastPathComponent()
+        }
+        return NSHomeDirectory() + "/Developer/projects/boros-token"
     }
     private let rates: [(String, TimeInterval)] = [("Fast (1 s)", 1), ("Normal (2 s)", 2), ("Relaxed (5 s)", 5)]
 

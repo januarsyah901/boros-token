@@ -1,14 +1,11 @@
 FROM node:22-alpine
 
-# Install sqlite CLI to run sqlite3 commands inside the container
-RUN apk add --no-cache sqlite
-
 WORKDIR /usr/src/app
 
-# Since there is no package.json (only native Node modules), we don't run npm install.
-# If you decide to add dependencies later, they will be handled.
+# Zero external npm dependencies (uses built-in node:sqlite).
 COPY . .
 
+ENV BOROS_HOST=0.0.0.0
 EXPOSE 4000
 
 CMD ["node", "dashboard_server.js"]

@@ -21,3 +21,6 @@ ENV/
 # System Files
 .DS_Store
 Thumbs.db
+
+# macOS Menu Bar Build Artifacts
+menubar/build/

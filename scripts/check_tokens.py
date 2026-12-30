@@ -86,10 +86,6 @@ def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     project_dir = os.path.dirname(script_dir)
     history_path = os.path.join(project_dir, "history_log.json")
-    
-    # Fallback paths
-    if not os.path.exists(history_path):
-        history_path = os.path.join(os.path.expanduser("~"), "Downloads/code/project/boros-token/history_log.json")
         
     db_sessions = {}
     if os.path.exists(history_path):
@@ -127,16 +123,6 @@ def main():
     pb_path = os.path.expanduser("~/.gemini/antigravity/agyhub_summaries_proto.pb")
     pb_summaries = load_pb_summaries(pb_path)
 
-    # Known/hardcoded conversation names mapping
-    KNOWN_NAMES = {
-        "9a822d27-840d-4b70-950c-d5679ecd402a": "Token Usage Monitoring Script",
-        "3fb97d03-ccef-4327-abef-b9cd36ba048c": "boros token setup",
-        "dfcb49a0-09b5-4f2f-944b-2687e78dc53c": "rongsokin",
-        "5b515fe2-2315-4c4b-b5a8-b7ee6f046aea": "agy setup",
-        "545f4a20-6099-4208-99b1-193cfdf96e71": "ghost setup",
-        "a5e90a8e-b59f-4a37-91bb-5bb0e8a97ec7": "TA"
-    }
-
     brain_dir = os.path.expanduser("~/.gemini/antigravity-cli/brain")
     results = []
     
@@ -145,14 +131,7 @@ def main():
             dpath = os.path.join(brain_dir, cid)
             if os.path.isdir(dpath) and len(cid) == 36:
                 tpath = os.path.join(dpath, ".system_generated/logs/transcript.jsonl")
-                name = ""
-
-                # 1. Check known names map first
-                if cid in KNOWN_NAMES:
-                    name = KNOWN_NAMES[cid]
-                # 2. Check agyhub pb summaries
-                elif cid in pb_summaries:
-                    name = pb_summaries[cid]
+                name = pb_summaries.get(cid, "")
                 
                 # 3. Fallback to transcript log first
                 if not name and os.path.exists(tpath):

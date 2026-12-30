@@ -8,12 +8,13 @@ const fs = require('fs');
 const path = require('path');
 const { calculateCost } = require('./pricing_registry');
 
-const DEFAULT_DB_PATH = path.join(__dirname, 'boros.db');
+const DEFAULT_DB_PATH = path.join(__dirname, '..', 'boros.db');
 
 class BorosDatabase {
     constructor(dbPath = DEFAULT_DB_PATH) {
         this.dbPath = dbPath;
         this.db = null;
+        this._insertEventStmt = null;
         this.init();
     }
 
@@ -65,6 +66,14 @@ class BorosDatabase {
                 updated_at TEXT NOT NULL
             );
         `);
+
+        this._insertEventStmt = this.db.prepare(`
+            INSERT INTO events (
+                timestamp, agent, source, session_id, model, state,
+                current_input, current_output, current_cache_read,
+                total_input, total_output, context_window, cwd, cost, raw_payload
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
     }
 
     migrateFromHistoryJson(jsonPath) {
@@ -80,40 +89,39 @@ class BorosDatabase {
             const history = data.history || [];
             if (!history.length) return 0;
 
-            const insertStmt = this.db.prepare(`
-                INSERT INTO events (
-                    timestamp, agent, source, session_id, model, state,
-                    current_input, current_output, current_cache_read,
-                    total_input, total_output, context_window, cwd, cost, raw_payload
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            `);
-
             let migrated = 0;
-            for (const item of history) {
-                const modelName = item.model || 'unknown';
-                const inTokens = item.current_input || 0;
-                const outTokens = item.current_output || 0;
-                const cacheTokens = item.current_cache_read || 0;
-                const costCalc = calculateCost(modelName, inTokens, outTokens, cacheTokens);
+            this.db.exec('BEGIN');
+            try {
+                for (const item of history) {
+                    const modelName = item.model || 'unknown';
+                    const inTokens = item.current_input || 0;
+                    const outTokens = item.current_output || 0;
+                    const cacheTokens = item.current_cache_read || 0;
+                    const costCalc = calculateCost(modelName, inTokens, outTokens, cacheTokens);
 
-                insertStmt.run(
-                    item.timestamp || new Date().toISOString(),
-                    item.source || item.agent || 'unknown',
-                    item.source || 'unknown',
-                    item.session_id || null,
-                    modelName,
-                    item.state || 'idle',
-                    inTokens,
-                    outTokens,
-                    cacheTokens,
-                    item.total_input || 0,
-                    item.total_output || 0,
-                    item.context_window || 0,
-                    item.cwd || 'Global',
-                    costCalc.totalCost,
-                    JSON.stringify(item)
-                );
-                migrated++;
+                    this._insertEventStmt.run(
+                        item.timestamp || new Date().toISOString(),
+                        item.source || item.agent || 'unknown',
+                        item.source || 'unknown',
+                        item.session_id || null,
+                        modelName,
+                        item.state || 'idle',
+                        inTokens,
+                        outTokens,
+                        cacheTokens,
+                        item.total_input || 0,
+                        item.total_output || 0,
+                        item.context_window || 0,
+                        item.cwd || 'Global',
+                        costCalc.totalCost,
+                        JSON.stringify(item)
+                    );
+                    migrated++;
+                }
+                this.db.exec('COMMIT');
+            } catch (txErr) {
+                try { this.db.exec('ROLLBACK'); } catch {}
+                throw txErr;
             }
 
             console.log(`[Database] Migrated ${migrated} past events from history_log.json into SQLite.`);
@@ -131,15 +139,7 @@ class BorosDatabase {
         const cacheTokens = event.current_cache_read || 0;
         const costCalc = calculateCost(modelName, inTokens, outTokens, cacheTokens);
 
-        const stmt = this.db.prepare(`
-            INSERT INTO events (
-                timestamp, agent, source, session_id, model, state,
-                current_input, current_output, current_cache_read,
-                total_input, total_output, context_window, cwd, cost, raw_payload
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-
-        stmt.run(
+        this._insertEventStmt.run(
             event.timestamp || new Date().toISOString(),
             event.agent || event.source || 'unknown',
             event.source || 'unknown',
@@ -199,8 +199,11 @@ class BorosDatabase {
             params.push(to);
         }
 
+        const safeLimit = Math.min(Math.max(Number.parseInt(limit, 10) || 100, 1), 1000);
+        const safeOffset = Math.max(Number.parseInt(offset, 10) || 0, 0);
+
         sql += ' ORDER BY id DESC LIMIT ? OFFSET ?';
-        params.push(limit, offset);
+        params.push(safeLimit, safeOffset);
 
         const stmt = this.db.prepare(sql);
         return stmt.all(...params);
@@ -212,6 +215,7 @@ class BorosDatabase {
     }
 
     getDailyStats(days = 30) {
+        const safeDays = Math.min(Math.max(Number.parseInt(days, 10) || 30, 1), 3650);
         const stmt = this.db.prepare(`
             SELECT substr(timestamp, 1, 10) as date,
                    agent,
@@ -225,7 +229,7 @@ class BorosDatabase {
             GROUP BY date, agent
             ORDER BY date ASC
         `);
-        return stmt.all(days);
+        return stmt.all(safeDays);
     }
 
     getModelStats() {

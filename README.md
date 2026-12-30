@@ -42,19 +42,19 @@
 - **Grafik pemakaian dan tabel per model.** Visualisasi distribusi input dan output token, daftar request terbaru, serta rincian biaya per model, agent, dan proyek.
 - **Widget menu bar native (`BorosBar`).** Dibangun dengan SwiftUI dan AppKit untuk macOS 14+, lengkap dengan animasi panah arah (`↑` input, `↓` output), grafik 5 menit, bar `Context`, `Cache read`, dan ringkasan `TODAY`.
 - **Penyimpanan SQLite lokal.** Memakai `node:sqlite` bawaan Node.js (`boros.db`) untuk riwayat lengkap dengan query terindeks, plus siaran langsung lewat Server-Sent Events (`/api/stream`).
-- **Registri tarif terpusat.** Daftar harga per 1M token di [`pricing_registry.js`](pricing_registry.js) untuk model Anthropic, Google, OpenAI, xAI, dan DeepSeek, termasuk diskon `cache_read`.
+- **Registri tarif terpusat.** Daftar harga per 1M token di [`src/pricing_registry.js`](src/pricing_registry.js) untuk model Anthropic, Google, OpenAI, xAI, dan DeepSeek, termasuk diskon `cache_read`.
 
 ## Agent yang didukung
 
 | Agent | Ikon | Poller otomatis | Skrip sender |
 | --- | :---: | --- | --- |
-| Antigravity App / Orca | <img src="assets/icons/antigravity.png" alt="Antigravity" width="22" height="22"> | `poll_antigravity` | [`agy_sender.py`](agy_sender.py) |
-| Codex CLI dan Codex Desktop | <img src="assets/icons/codex.png" alt="Codex" width="22" height="22"> | `poll_codex`, `poll_codex_sessions` | [`codex_sender.py`](codex_sender.py) |
-| Claude Code | <img src="assets/icons/claude.png" alt="Claude Code" width="22" height="22"> | `poll_claude` | [`claudecode_sender.py`](claudecode_sender.py) |
-| OpenCode | <img src="assets/icons/opencode.png" alt="OpenCode" width="22" height="22"> | `poll_opencode` | [`opencode_sender.py`](opencode_sender.py) |
-| Grok CLI | <img src="assets/icons/grok.png" alt="Grok" width="22" height="22"> | `poll_grok` | [`grok_sender.py`](grok_sender.py) |
+| Antigravity App / Orca | <img src="assets/icons/antigravity.png" alt="Antigravity" width="22" height="22"> | `poll_antigravity` | [`senders/agy_sender.py`](senders/agy_sender.py) |
+| Codex CLI dan Codex Desktop | <img src="assets/icons/codex.png" alt="Codex" width="22" height="22"> | `poll_codex`, `poll_codex_sessions` | [`senders/codex_sender.py`](senders/codex_sender.py) |
+| Claude Code | <img src="assets/icons/claude.png" alt="Claude Code" width="22" height="22"> | `poll_claude` | [`senders/claudecode_sender.py`](senders/claudecode_sender.py) |
+| OpenCode | <img src="assets/icons/opencode.png" alt="OpenCode" width="22" height="22"> | `poll_opencode` | [`senders/opencode_sender.py`](senders/opencode_sender.py) |
+| Grok CLI | <img src="assets/icons/grok.png" alt="Grok" width="22" height="22"> | `poll_grok` | [`senders/grok_sender.py`](senders/grok_sender.py) |
 
-Angka biaya di UI merupakan estimasi dari [`pricing_registry.js`](pricing_registry.js), bukan tagihan resmi dari provider.
+Angka biaya di UI merupakan estimasi dari [`src/pricing_registry.js`](src/pricing_registry.js), bukan tagihan resmi dari provider.
 
 ## Pemasangan
 
@@ -114,8 +114,8 @@ Jika masih memakai [SwiftBar](https://github.com/swiftbar/SwiftBar):
 
 ```bash
 brew install --cask swiftbar
-chmod +x /path/to/boros-token/agy_swiftbar.py
-ln -s /path/to/boros-token/agy_swiftbar.py ~/Library/Application\ Support/SwiftBar/Plugins/agy_swiftbar.5s.py
+chmod +x /path/to/boros-token/scripts/swiftbar/agy_swiftbar.5s.py
+ln -s /path/to/boros-token/scripts/swiftbar/agy_swiftbar.5s.py ~/Library/Application\ Support/SwiftBar/Plugins/agy_swiftbar.5s.py
 ```
 
 Nonaktifkan plugin SwiftBar saat menjalankan BorosBar agar tidak muncul dua ikon di menu bar.
@@ -129,16 +129,17 @@ flowchart LR
     A["Log Agent Lokal<br/>(Antigravity, Codex, Claude, OpenCode, Grok)"] --> B["boros-agent-poller.py<br/>& *_sender.py"]
     B -->|POST /api/metadata| C["dashboard_server.js<br/>(:4000 + SSE)"]
     C --> D["boros.db<br/>(SQLite)"]
-    C --> E["Web Dashboard<br/>(index.html)"]
+    C --> E["Web Dashboard<br/>(public/index.html)"]
     C --> F["BorosBar<br/>(macOS Menu Bar)"]
 ```
 
 | Komponen | Peran |
 | --- | --- |
 | [`dashboard_server.js`](dashboard_server.js) | Server HTTP, stream SSE `/api/stream`, REST API, dan poller bawaan |
-| [`db.js`](db.js) | Skema SQLite dan query agregasi di `boros.db` |
-| [`pricing_registry.js`](pricing_registry.js) | Tarif token input, output, dan cache read per 1M token |
-| [`boros-agent-poller.py`](boros-agent-poller.py) | Poller persisten yang membaca log agent tanpa duplikasi saat restart |
+| [`src/db.js`](src/db.js) | Skema SQLite dan query agregasi di `boros.db` |
+| [`src/pricing_registry.js`](src/pricing_registry.js) | Tarif token input, output, dan cache read per 1M token |
+| [`boros-agent-poller.py`](boros-agent-poller.py) | Poller multi-agent persisten (opsional / standalone) |
+| [`senders/`](senders/) | Skrip penerima telemetri JSON via stdin dan wrapper CLI |
 | [`menubar/`](menubar/) | Aplikasi SwiftUI/AppKit `BorosBar` yang mem-poll `/api/state` |
 
 ## Wiring manual lewat CLI
@@ -146,21 +147,21 @@ flowchart LR
 Selain poller otomatis, kamu bisa mengirim JSON telemetri langsung ke skrip sender lewat `stdin`:
 
 ```bash
-cat payload.json | python3 agy_sender.py
-cat payload.json | python3 codex_sender.py
-cat payload.json | python3 claudecode_sender.py
-cat payload.json | python3 opencode_sender.py
-cat payload.json | python3 grok_sender.py
+cat payload.json | python3 senders/agy_sender.py
+cat payload.json | python3 senders/codex_sender.py
+cat payload.json | python3 senders/claudecode_sender.py
+cat payload.json | python3 senders/opencode_sender.py
+cat payload.json | python3 senders/grok_sender.py
 ```
 
 Contoh alias untuk `~/.zshrc` atau `~/.bash_profile`:
 
 ```bash
-alias agy-token='python3 /path/to/boros-token/agy_sender.py'
-alias codex-token='python3 /path/to/boros-token/codex_sender.py'
-alias claudecode-token='python3 /path/to/boros-token/claudecode_sender.py'
-alias opencode-token='python3 /path/to/boros-token/opencode_sender.py'
-alias grok-token='python3 /path/to/boros-token/grok_sender.py'
+alias agy-token='python3 /path/to/boros-token/senders/agy_sender.py'
+alias codex-token='python3 /path/to/boros-token/senders/codex_sender.py'
+alias claudecode-token='python3 /path/to/boros-token/senders/claudecode_sender.py'
+alias opencode-token='python3 /path/to/boros-token/senders/opencode_sender.py'
+alias grok-token='python3 /path/to/boros-token/senders/grok_sender.py'
 ```
 
 <details>
@@ -174,11 +175,11 @@ Tanyakan dulu apakah saya ingin mode Docker atau Local/Native:
 - Local/Native: jalankan `./boros-restart.sh`.
 
 Setelah itu, cari konfigurasi hook/wrapper CLI agent ini lalu teruskan output JSON token telemetry ke skrip sender yang sesuai:
-- Antigravity / Agy: /absolute/path/to/boros-token/agy_sender.py
-- Codex: /absolute/path/to/boros-token/codex_sender.py
-- Claude Code: /absolute/path/to/boros-token/claudecode_sender.py
-- OpenCode: /absolute/path/to/boros-token/opencode_sender.py
-- Grok CLI: /absolute/path/to/boros-token/grok_sender.py
+- Antigravity / Agy: /absolute/path/to/boros-token/senders/agy_sender.py
+- Codex: /absolute/path/to/boros-token/senders/codex_sender.py
+- Claude Code: /absolute/path/to/boros-token/senders/claudecode_sender.py
+- OpenCode: /absolute/path/to/boros-token/senders/opencode_sender.py
+- Grok CLI: /absolute/path/to/boros-token/senders/grok_sender.py
 
 Ganti /absolute/path/to/boros-token dengan path proyek di mesin saya.
 ```
@@ -243,12 +244,16 @@ Contoh JSON yang diterima `POST /api/metadata`:
 
 ```text
 boros-token/
-├── dashboard_server.js         # Server HTTP, SSE, REST API, dan poller bawaan
-├── db.js                       # Skema SQLite dan helper query (boros.db)
-├── pricing_registry.js         # Registri tarif token per 1M token
-├── index.html                  # UI web dashboard
-├── boros-agent-poller.py       # Poller multi-agent persisten
-├── *_sender.py                 # Skrip penerima telemetri JSON via stdin
+├── dashboard_server.js         # Entrypoint server HTTP, SSE, REST API, dan poller bawaan
+├── boros-agent-poller.py       # Poller multi-agent persisten (standalone)
+├── package.json                # Metadata proyek & skrip npm start/test (zero deps)
+├── src/
+│   ├── db.js                   # Skema SQLite dan helper query (boros.db)
+│   └── pricing_registry.js     # Registri tarif token per 1M token
+├── public/
+│   ├── index.html              # UI web dashboard
+│   └── favicon.png             # Ikon dashboard
+├── senders/                    # Skrip penerima telemetri JSON (DRY) & wrapper CLI
 ├── docs/
 │   └── assets/
 │       └── banner.svg          # Banner header README
@@ -256,8 +261,10 @@ boros-token/
 │   ├── icons/                  # Brandmark dan ikon agent
 │   └── screenshots/            # Tangkapan layar dashboard dan BorosBar
 ├── menubar/                    # Aplikasi macOS native BorosBar (SwiftUI/AppKit)
-├── scripts/                    # Skrip start/stop/restart dan autostart
-└── tests/                      # Unit test poller Python
+├── scripts/
+│   ├── swiftbar/               # Plugin & helper SwiftBar (legacy)
+│   └── *.sh / check_tokens.py  # Skrip start/stop/restart, autostart, dan utility
+└── tests/                      # Unit test Node.js dan Python
 ```
 
 ## Dukungan dan lisensi

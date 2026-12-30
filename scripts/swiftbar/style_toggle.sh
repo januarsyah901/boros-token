@@ -1,6 +1,6 @@
 #!/bin/sh
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-STYLE_FILE="$SCRIPT_DIR/../.menu_style"
+STYLE_FILE="$SCRIPT_DIR/../../.menu_style"
 CURR=$(cat "$STYLE_FILE" 2>/dev/null || echo "2")
 if [ "$CURR" = "1" ]; then
     echo 2 > "$STYLE_FILE"

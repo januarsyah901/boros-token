@@ -1,13 +1,15 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
 const { DatabaseSync } = require('node:sqlite');
 const { fileURLToPath } = require('url');
-const { dbInstance } = require('./db');
-const { PRICING_TABLE, resolvePricing, calculateCost } = require('./pricing_registry');
+const { dbInstance } = require('./src/db');
+const { PRICING_TABLE, calculateCost } = require('./src/pricing_registry');
 
-const PORT = process.env.BOROS_PORT || 4000;
+const PORT = Number.parseInt(process.env.BOROS_PORT || '4000', 10) || 4000;
+const HOST = process.env.BOROS_HOST || '127.0.0.1';
+const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
+const PUBLIC_DIR = path.join(__dirname, 'public');
 const DB_FILE = path.join(__dirname, 'history_log.json');
 const CODEX_DB = path.join(process.env.HOME || '', '.codex', 'logs_2.sqlite');
 const CODEX_STATE_DB = path.join(process.env.HOME || '', '.codex', 'state_5.sqlite');
@@ -163,16 +165,22 @@ function processPayload(payload) {
 
 // Save state to disk (debounced to reduce I/O)
 let saveTimer = null;
+function flushStateToDisk() {
+    if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+    }
+    try {
+        const data = JSON.stringify({ latestState, latestStates, history }, null, 2);
+        fs.writeFileSync(DB_FILE, data, 'utf8');
+    } catch (e) {
+        console.error('Error saving history to disk:', e);
+    }
+}
+
 function saveStateToDisk() {
     if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-        try {
-            const data = JSON.stringify({ latestState, latestStates, history }, null, 2);
-            fs.writeFileSync(DB_FILE, data, 'utf8');
-        } catch (e) {
-            console.error('Error saving history to disk:', e);
-        }
-    }, 500);
+    saveTimer = setTimeout(flushStateToDisk, 500);
 }
 
 // Load state
@@ -332,23 +340,30 @@ function addToHistory(state) {
     if (history.length > 500) history.shift();
 }
 
-function sqliteJson(dbPath, query, cb) {
-    if (!fs.existsSync(dbPath)) {
-        cb(null, []);
-        return;
-    }
-
-    execFile('sqlite3', ['-json', dbPath, query], { timeout: 10000, maxBuffer: 1024 * 1024 * 8 }, (err, stdout) => {
-        if (err) {
-            cb(err);
-            return;
-        }
+function getSqliteLatestMtime(dbPath) {
+    let latestMtime = fs.statSync(dbPath).mtimeMs;
+    const walPath = `${dbPath}-wal`;
+    if (fs.existsSync(walPath)) {
         try {
-            cb(null, stdout.trim() ? JSON.parse(stdout) : []);
-        } catch (e) {
-            cb(e);
-        }
-    });
+            latestMtime = Math.max(latestMtime, fs.statSync(walPath).mtimeMs);
+        } catch {}
+    }
+    return latestMtime;
+}
+
+function querySqliteReadOnly(dbPath, sql, params = []) {
+    if (!fs.existsSync(dbPath)) return [];
+    let db = null;
+    try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        return db.prepare(sql).all(...params);
+    } catch {
+        return [];
+    } finally {
+        try {
+            if (db) db.close();
+        } catch {}
+    }
 }
 
 function parseKv(body, key) {
@@ -532,19 +547,17 @@ function pollCodex() {
     // 1. Poll from state_5.sqlite as fallback for threads without rollout files
     if (fs.existsSync(CODEX_STATE_DB)) {
         try {
-            let latestMtime = fs.statSync(CODEX_STATE_DB).mtimeMs;
-            const walPath = `${CODEX_STATE_DB}-wal`;
-            if (fs.existsSync(walPath)) {
-                latestMtime = Math.max(latestMtime, fs.statSync(walPath).mtimeMs);
-            }
+            const latestMtime = getSqliteLatestMtime(CODEX_STATE_DB);
             const lastMtime = pollState.codexStateDbMtime || 0;
             if (!lastMtime || latestMtime > lastMtime) {
                 pollState.codexStateDbMtime = latestMtime;
                 pollStateDirty = true;
-                const query = "select id, model, tokens_used, cwd, originator from threads where tokens_used > 0";
-                sqliteJson(CODEX_STATE_DB, query, (err, rows) => {
-                    if (err || !rows || !rows.length) return;
+                const rows = querySqliteReadOnly(
+                    CODEX_STATE_DB,
+                    'select id, model, tokens_used, cwd, originator from threads where tokens_used > 0'
+                );
 
+                if (rows.length) {
                     if (!pollState.codexThreadTokens) {
                         pollState.codexThreadTokens = {};
                     }
@@ -553,7 +566,7 @@ function pollCodex() {
                         const threadId = row.id;
                         if (trackedSessionThreads.has(threadId)) return;
 
-                        const tokensUsed = parseInt(row.tokens_used) || 0;
+                        const tokensUsed = parseInt(row.tokens_used, 10) || 0;
                         const model = row.model || 'codex';
                         const cwd = row.cwd || __dirname;
                         const isDesktop = /desktop/i.test(row.originator || '');
@@ -593,7 +606,7 @@ function pollCodex() {
                             });
                         }
                     });
-                });
+                }
             }
         } catch {}
     }
@@ -601,10 +614,10 @@ function pollCodex() {
     // 2. Poll from logs_2.sqlite (backward compatibility)
     if (fs.existsSync(CODEX_DB)) {
         try {
-            const stats = fs.statSync(CODEX_DB);
+            const latestMtime = getSqliteLatestMtime(CODEX_DB);
             const lastMtime = pollState.codexDbMtime || 0;
-            if (!lastMtime || stats.mtimeMs > lastMtime) {
-                pollState.codexDbMtime = stats.mtimeMs;
+            if (!lastMtime || latestMtime > lastMtime) {
+                pollState.codexDbMtime = latestMtime;
                 pollStateDirty = true;
                 const where = `
                     target = 'codex_otel.trace_safe'
@@ -612,13 +625,20 @@ function pollCodex() {
                     and feedback_log_body like '%event.kind=response.completed%'
                     and feedback_log_body like '%input_token_count=%'
                 `;
-                const query = pollState.codexLastLogId > 0
-                    ? `select id, ts, feedback_log_body from logs where id > ${pollState.codexLastLogId} and ${where} order by id asc limit 20`
-                    : `select id, ts, feedback_log_body from logs where ${where} order by id desc limit 1`;
+                const lastId = Number(pollState.codexLastLogId) || 0;
+                const rows = lastId > 0
+                    ? querySqliteReadOnly(
+                        CODEX_DB,
+                        `select id, ts, feedback_log_body from logs where id > ? and ${where} order by id asc limit 20`,
+                        [lastId]
+                    )
+                    : querySqliteReadOnly(
+                        CODEX_DB,
+                        `select id, ts, feedback_log_body from logs where ${where} order by id desc limit 1`
+                    );
 
-                sqliteJson(CODEX_DB, query, (err, rows) => {
-                    if (err || !rows || !rows.length) return;
-                    if (pollState.codexLastLogId === 0) rows.reverse();
+                if (rows.length) {
+                    if (lastId === 0) rows.reverse();
 
                     rows.forEach(row => {
                         const body = row.feedback_log_body || '';
@@ -652,7 +672,7 @@ function pollCodex() {
                         });
                         pollState.codexLastLogId = Math.max(pollState.codexLastLogId, row.id);
                     });
-                });
+                }
             }
         } catch {}
     }
@@ -662,12 +682,12 @@ function pollOpenCode() {
     if (!fs.existsSync(OPENCODE_DB)) return;
 
     try {
-        const stats = fs.statSync(OPENCODE_DB);
+        const latestMtime = getSqliteLatestMtime(OPENCODE_DB);
         const lastMtime = pollState.opencodeDbMtime || 0;
-        if (lastMtime > 0 && stats.mtimeMs <= lastMtime) {
+        if (lastMtime > 0 && latestMtime <= lastMtime) {
             return;
         }
-        pollState.opencodeDbMtime = stats.mtimeMs;
+        pollState.opencodeDbMtime = latestMtime;
         pollStateDirty = true;
     } catch {
         return;
@@ -678,53 +698,59 @@ function pollOpenCode() {
         and json_extract(m.data, '$.tokens.input') is not null
         and (json_extract(m.data, '$.tokens.input') > 0 or json_extract(m.data, '$.tokens.output') > 0)
     `;
-    const query = pollState.opencodeLastTime > 0
-        ? `select m.id, m.session_id, m.time_created, m.data, s.directory from message m left join session s on s.id = m.session_id where m.time_created > ${pollState.opencodeLastTime} and ${where} order by m.time_created asc limit 20`
-        : `select m.id, m.session_id, m.time_created, m.data, s.directory from message m left join session s on s.id = m.session_id where ${where} order by m.time_created desc limit 1`;
+    const lastTime = Number(pollState.opencodeLastTime) || 0;
+    const rows = lastTime > 0
+        ? querySqliteReadOnly(
+            OPENCODE_DB,
+            `select m.id, m.session_id, m.time_created, m.data, s.directory from message m left join session s on s.id = m.session_id where m.time_created > ? and ${where} order by m.time_created asc limit 20`,
+            [lastTime]
+        )
+        : querySqliteReadOnly(
+            OPENCODE_DB,
+            `select m.id, m.session_id, m.time_created, m.data, s.directory from message m left join session s on s.id = m.session_id where ${where} order by m.time_created desc limit 1`
+        );
 
-    sqliteJson(OPENCODE_DB, query, (err, rows) => {
-        if (err || !rows || !rows.length) return;
-        if (pollState.opencodeLastTime === 0) rows.reverse();
+    if (!rows.length) return;
+    if (lastTime === 0) rows.reverse();
 
-        rows.forEach(row => {
-            let data;
-            try {
-                data = JSON.parse(row.data || '{}');
-            } catch (e) {
-                return;
-            }
+    rows.forEach(row => {
+        let data;
+        try {
+            data = JSON.parse(row.data || '{}');
+        } catch (e) {
+            return;
+        }
 
-            const tokens = data.tokens || {};
-            const cache = tokens.cache || {};
-            const inputTokens = tokens.input || 0;
-            const outputTokens = tokens.output || 0;
-            const cacheRead = cache.read || 0;
-            const totalTokens = tokens.total || inputTokens + outputTokens + cacheRead || 1;
-            const model = data.modelID || data.model?.modelID || 'opencode';
+        const tokens = data.tokens || {};
+        const cache = tokens.cache || {};
+        const inputTokens = tokens.input || 0;
+        const outputTokens = tokens.output || 0;
+        const cacheRead = cache.read || 0;
+        const totalTokens = tokens.total || inputTokens + outputTokens + cacheRead || 1;
+        const model = data.modelID || data.model?.modelID || 'opencode';
 
-            processPayload({
-                agent: 'opencode',
-                source: 'opencode',
-                product: 'opencode',
-                session_id: row.session_id,
-                conversation_id: row.session_id,
-                cwd: row.directory || data.path?.cwd || __dirname,
-                model: { id: model, display_name: model },
-                agent_state: 'idle',
-                context_window: {
-                    total_input_tokens: inputTokens + cacheRead,
-                    total_output_tokens: outputTokens,
-                    context_window_size: Math.max(totalTokens, 1),
-                    used_percentage: Math.min(100, ((inputTokens + outputTokens) / Math.max(totalTokens, 1)) * 100),
-                    current_usage: {
-                        input_tokens: inputTokens,
-                        output_tokens: outputTokens,
-                        cache_read_input_tokens: cacheRead
-                    }
+        processPayload({
+            agent: 'opencode',
+            source: 'opencode',
+            product: 'opencode',
+            session_id: row.session_id,
+            conversation_id: row.session_id,
+            cwd: row.directory || data.path?.cwd || __dirname,
+            model: { id: model, display_name: model },
+            agent_state: 'idle',
+            context_window: {
+                total_input_tokens: inputTokens + cacheRead,
+                total_output_tokens: outputTokens,
+                context_window_size: Math.max(totalTokens, 1),
+                used_percentage: Math.min(100, ((inputTokens + outputTokens) / Math.max(totalTokens, 1)) * 100),
+                current_usage: {
+                    input_tokens: inputTokens,
+                    output_tokens: outputTokens,
+                    cache_read_input_tokens: cacheRead
                 }
-            });
-            pollState.opencodeLastTime = Math.max(pollState.opencodeLastTime, row.time_created);
+            }
         });
+        pollState.opencodeLastTime = Math.max(pollState.opencodeLastTime, row.time_created);
     });
 }
 
@@ -766,9 +792,10 @@ function pollClaude() {
                             continue;
                         }
 
-                        const lastRead = pollState.claudeFileOffsets[filePath] || 0;
+                        let lastRead = pollState.claudeFileOffsets[filePath] || 0;
                         const content = fs.readFileSync(filePath, 'utf8');
                         const lines = content.split('\n').filter(Boolean);
+                        if (lastRead > lines.length) lastRead = 0;
 
                         if (lastRead === 0) {
                             pollState.claudeFileOffsets[filePath] = lines.length;
@@ -1207,7 +1234,8 @@ function pollGrok() {
 
         const content = fs.readFileSync(GROK_LOG, 'utf8');
         const lines = content.split('\n').filter(Boolean);
-        const lastRead = pollState.grokLastLine || 0;
+        let lastRead = pollState.grokLastLine || 0;
+        if (lastRead > lines.length) lastRead = 0;
 
         if (lastRead === 0) {
             pollState.grokLastLine = lines.length;
@@ -1319,18 +1347,18 @@ const server = http.createServer((req, res) => {
     const queryParams = new URLSearchParams(search || '');
 
     if (req.method === 'GET' && pathname === '/') {
-        fs.readFile(path.join(__dirname, 'index.html'), 'utf8', (err, html) => {
+        fs.readFile(path.join(PUBLIC_DIR, 'index.html'), 'utf8', (err, html) => {
             if (err) {
                 res.writeHead(500, { 'Content-Type': 'text/plain' });
                 res.end('Error loading dashboard UI');
                 return;
             }
-            res.writeHead(200, { 'Content-Type': 'text/html' });
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
             res.end(html);
         });
     }
     else if (req.method === 'GET' && (pathname === '/favicon.png' || pathname === '/favicon.ico')) {
-        fs.readFile(path.join(__dirname, 'favicon.png'), (err, content) => {
+        fs.readFile(path.join(PUBLIC_DIR, 'favicon.png'), (err, content) => {
             if (err) {
                 res.writeHead(404, { 'Content-Type': 'text/plain' });
                 res.end('Not Found');
@@ -1356,7 +1384,8 @@ const server = http.createServer((req, res) => {
         res.end(JSON.stringify(PRICING_TABLE));
     }
     else if (req.method === 'GET' && pathname === '/api/stats/daily') {
-        const days = parseInt(queryParams.get('days') || '30', 10);
+        const rawDays = Number.parseInt(queryParams.get('days') || '30', 10);
+        const days = Math.min(Math.max(Number.isFinite(rawDays) ? rawDays : 30, 1), 3650);
         const stats = dbInstance.getDailyStats(days);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(stats));
@@ -1371,8 +1400,10 @@ const server = http.createServer((req, res) => {
             const agent = queryParams.get('agent');
             const from = queryParams.get('from');
             const to = queryParams.get('to');
-            const limit = parseInt(queryParams.get('limit') || '100', 10);
-            const offset = parseInt(queryParams.get('offset') || '0', 10);
+            const rawLimit = Number.parseInt(queryParams.get('limit') || '100', 10);
+            const rawOffset = Number.parseInt(queryParams.get('offset') || '0', 10);
+            const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 100, 1), 1000);
+            const offset = Math.max(Number.isFinite(rawOffset) ? rawOffset : 0, 0);
 
             const events = dbInstance.getFilteredEvents({ agent, from, to, limit, offset });
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1388,10 +1419,29 @@ const server = http.createServer((req, res) => {
     }
     else if (req.method === 'POST' && pathname === '/api/metadata') {
         let body = '';
-        req.on('data', chunk => { body += chunk; });
+        let bodyBytes = 0;
+        let tooLarge = false;
+        req.on('data', chunk => {
+            if (tooLarge) return;
+            bodyBytes += chunk.length;
+            if (bodyBytes > MAX_BODY_BYTES) {
+                tooLarge = true;
+                res.writeHead(413, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Payload too large' }));
+                req.resume();
+                return;
+            }
+            body += chunk.toString('utf8');
+        });
         req.on('end', () => {
+            if (tooLarge) return;
             try {
                 const payload = JSON.parse(body);
+                if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+                    res.writeHead(400, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ error: 'Payload must be a JSON object' }));
+                    return;
+                }
                 const result = processPayload(payload);
 
                 res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1443,9 +1493,38 @@ const server = http.createServer((req, res) => {
     }
 });
 
-server.listen(PORT, () => {
-    console.log(`[Dashboard Server] Running at http://localhost:${PORT}`);
+let pollTimer = null;
+
+function shutdown(signal) {
+    console.log(`[Dashboard Server] Received ${signal}, shutting down cleanly...`);
+    if (pollTimer) clearInterval(pollTimer);
+    if (pollStateDirty) {
+        try {
+            dbInstance.savePollState('agent_poll_state', pollState);
+            pollStateDirty = false;
+        } catch {}
+    }
+    flushStateToDisk();
+    while (clients.length > 0) {
+        const client = clients.pop();
+        try { client.end(); } catch {}
+    }
+    server.close(() => {
+        try { dbInstance.close(); } catch {}
+        process.exit(0);
+    });
+    setTimeout(() => {
+        try { dbInstance.close(); } catch {}
+        process.exit(0);
+    }, 1500).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+server.listen(PORT, HOST, () => {
+    console.log(`[Dashboard Server] Running at http://${HOST}:${PORT}`);
     console.log(`[Dashboard Server] ${history.length} in-memory events loaded.`);
     pollAgentDatabases();
-    setInterval(pollAgentDatabases, 2000);
+    pollTimer = setInterval(pollAgentDatabases, 2000);
 });

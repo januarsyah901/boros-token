@@ -11,12 +11,13 @@ import urllib.request
 # <bitbar.desc>Displays live token usage in macOS Menu Bar with switchable UI styles</bitbar.desc>
 # <bitbar.dependencies>python3</bitbar.dependencies>
 
-BASE_DIR = os.path.dirname(os.path.realpath(__file__))
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+BASE_DIR = os.path.dirname(os.path.dirname(SCRIPT_DIR))
 STYLE_FILE = os.path.join(BASE_DIR, ".menu_style")
 
-SCRIPT_STYLE_A = os.path.join(BASE_DIR, "scripts", "style_a.sh")
-SCRIPT_STYLE_B = os.path.join(BASE_DIR, "scripts", "style_b.sh")
-SCRIPT_TOGGLE = os.path.join(BASE_DIR, "scripts", "style_toggle.sh")
+SCRIPT_STYLE_A = os.path.join(SCRIPT_DIR, "style_a.sh")
+SCRIPT_STYLE_B = os.path.join(SCRIPT_DIR, "style_b.sh")
+SCRIPT_TOGGLE = os.path.join(SCRIPT_DIR, "style_toggle.sh")
 
 SCRIPT_SERVER_START = os.path.join(BASE_DIR, "scripts", "server_start.sh")
 SCRIPT_SERVER_STOP = os.path.join(BASE_DIR, "scripts", "server_stop.sh")
