@@ -7,73 +7,86 @@
       <stop offset="1" stop-color="#172030"/>
     </linearGradient>
     <linearGradient id="word" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#60a5fa"/>
-      <stop offset="0.55" stop-color="#38bdf8"/>
-      <stop offset="1" stop-color="#34d399"/>
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="0.58" stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#38bdf8"/>
     </linearGradient>
-    <linearGradient id="markStroke" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#60a5fa"/>
-      <stop offset="1" stop-color="#34d399"/>
-    </linearGradient>
-    <linearGradient id="barBlue" x1="0" y1="1" x2="0" y2="0">
-      <stop offset="0" stop-color="#2563eb" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#60a5fa"/>
-    </linearGradient>
-    <linearGradient id="barGreen" x1="0" y1="1" x2="0" y2="0">
-      <stop offset="0" stop-color="#059669" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#34d399"/>
-    </linearGradient>
-    <linearGradient id="areaFade" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#60a5fa" stop-opacity="0.28"/>
-      <stop offset="1" stop-color="#60a5fa" stop-opacity="0"/>
+    <linearGradient id="ringBlue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5b8cff"/>
+      <stop offset="1" stop-color="#3465eb"/>
     </linearGradient>
   </defs>
 
   <rect width="1280" height="320" rx="16" fill="url(#bg)"/>
 
-  <!-- Subtle telemetry rings on the right -->
-  <g fill="none" stroke="#60a5fa" stroke-opacity="0.13" stroke-width="1.2">
-    <circle cx="1076" cy="160" r="126"/>
-    <circle cx="1076" cy="160" r="90" stroke="#34d399" stroke-opacity="0.16"/>
+  <!-- Telemetry rings on the right (matching cepaty composition) -->
+  <g fill="none">
+    <circle cx="1076" cy="160" r="120" stroke="#5b8cff" stroke-opacity="0.14" stroke-width="1.2"/>
+    <circle cx="1076" cy="160" r="88" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.2"/>
   </g>
 
-  <!-- Stylized Boros token mark + mini telemetry card -->
-  <g transform="translate(972 68)">
-    <!-- Rounded backdrop panel -->
-    <rect x="0" y="0" width="208" height="184" rx="22" fill="#0f172a" fill-opacity="0.72" stroke="#334155" stroke-opacity="0.75" stroke-width="1.4"/>
+  <!-- Subtle accent dots -->
+  <circle cx="1166" cy="80" r="4" fill="#38bdf8"/>
+  <circle cx="980" cy="232" r="4" fill="#5b8cff"/>
 
-    <!-- Top token badge (nod to Boros bot icon) -->
-    <rect x="20" y="18" width="42" height="42" rx="12" fill="#1e293b" stroke="url(#markStroke)" stroke-width="1.8"/>
-    <path d="M 33 34 L 40 39 L 33 44" fill="none" stroke="#60a5fa" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="43" y1="44" x2="50" y2="44" stroke="#34d399" stroke-width="2.4" stroke-linecap="round"/>
+  <!-- Official Boros Token mascot (vector matching favicon.png) -->
+  <g transform="translate(976 62) scale(1.0)">
+    <!-- Outer blue octagon border -->
+    <path d="M 61 48
+             L 139 48
+             Q 148 48 154 54
+             L 174 74
+             Q 180 80 180 89
+             L 180 139
+             Q 180 148 174 154
+             L 154 174
+             Q 148 180 139 180
+             L 61 180
+             Q 52 180 46 174
+             L 26 154
+             Q 20 148 20 139
+             L 20 89
+             Q 20 80 26 74
+             L 46 54
+             Q 52 48 61 48 Z"
+          fill="url(#ringBlue)" stroke="#2c5ce0" stroke-width="3.5" stroke-linejoin="round"/>
 
-    <!-- Token direction pills -->
-    <text x="74" y="34" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#60a5fa">↑ IN</text>
-    <text x="128" y="34" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="600" fill="#34d399">↓ OUT</text>
-    <line x1="74" y1="48" x2="184" y2="48" stroke="#334155" stroke-width="3" stroke-linecap="round"/>
-    <line x1="74" y1="48" x2="146" y2="48" stroke="url(#markStroke)" stroke-width="3" stroke-linecap="round"/>
+    <!-- White inner octagon face -->
+    <path d="M 66 64
+             L 134 64
+             Q 140 64 144 68
+             L 160 84
+             Q 164 88 164 94
+             L 164 134
+             Q 164 140 160 144
+             L 144 160
+             Q 140 164 134 164
+             L 66 164
+             Q 60 164 56 160
+             L 40 144
+             Q 36 140 36 134
+             L 36 94
+             Q 36 88 40 84
+             L 56 68
+             Q 60 64 66 64 Z"
+          fill="#ffffff"/>
 
-    <!-- Usage bars -->
-    <rect x="24" y="106" width="12" height="54" rx="4" fill="url(#barBlue)"/>
-    <rect x="44" y="128" width="12" height="32" rx="4" fill="url(#barGreen)"/>
-    <rect x="64" y="92" width="12" height="68" rx="4" fill="url(#barBlue)"/>
-    <rect x="84" y="118" width="12" height="42" rx="4" fill="url(#barGreen)"/>
-    <rect x="104" y="82" width="12" height="78" rx="4" fill="url(#barBlue)"/>
-    <rect x="124" y="114" width="12" height="46" rx="4" fill="url(#barGreen)"/>
-    <rect x="144" y="96" width="12" height="64" rx="4" fill="url(#barBlue)"/>
-    <rect x="164" y="124" width="12" height="36" rx="4" fill="url(#barGreen)"/>
+    <!-- Terminal cap badge (>_ on top) -->
+    <rect x="64" y="26" width="72" height="46" rx="13" fill="#132140" stroke="#0d172e" stroke-width="2.5"/>
+    <path d="M 80 39 L 94 49 L 80 59" fill="none" stroke="#ffffff" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="103" y1="59" x2="119" y2="59" stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
 
-    <!-- Sparkline curve -->
-    <path d="M 24 102 C 44 86, 62 110, 84 88 C 102 70, 120 100, 142 84 C 158 72, 170 84, 184 78 L 184 160 L 24 160 Z" fill="url(#areaFade)"/>
-    <path d="M 24 102 C 44 86, 62 110, 84 88 C 102 70, 120 100, 142 84 C 158 72, 170 84, 184 78" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round"/>
+    <!-- Left eye -->
+    <ellipse cx="73" cy="116" rx="10.5" ry="13.5" fill="#132140"/>
+    <circle cx="75.5" cy="110.5" r="3.6" fill="#ffffff"/>
 
-    <!-- Baseline -->
-    <line x1="20" y1="162" x2="188" y2="162" stroke="#334155" stroke-width="1"/>
+    <!-- Right eye -->
+    <ellipse cx="127" cy="116" rx="10.5" ry="13.5" fill="#132140"/>
+    <circle cx="129.5" cy="110.5" r="3.6" fill="#ffffff"/>
+
+    <!-- Smile -->
+    <path d="M 89 131 Q 100 143 111 131" fill="none" stroke="#132140" stroke-width="4.8" stroke-linecap="round"/>
   </g>
-
-  <!-- Accent dots on telemetry rings -->
-  <circle cx="1188" cy="100" r="4" fill="#34d399"/>
-  <circle cx="964" cy="218" r="4" fill="#60a5fa"/>
 
   <!-- Left typography -->
   <text x="80" y="140" font-family="-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',Helvetica,Arial,sans-serif" font-size="72" font-weight="700" letter-spacing="-2" fill="url(#word)">Boros Token</text>
